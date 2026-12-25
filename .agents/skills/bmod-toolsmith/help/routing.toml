@@ -1,0 +1,23 @@
+[module]
+role = "Build, maintain and test skills, agents, templates and BMods."
+not_for = "App code implementation (bmad-agent-dev) or non-repeating one-off asks."
+rules = [
+  "Author, review, package or migrate with bmad-toolsmith.",
+  "Test skills or overrides with bmad-eval.",
+  "New templates via bmad-toolsmith, extensions via bmad-customize, filling via bmad-facilitate.",
+]
+
+[[routes]]
+kind = "intent"
+when = "Edit skill source vs override installed skill vs fill template"
+recommend = "bmad-toolsmith | bmad-customize | bmad-facilitate"
+alt = ["bmad setup <code>"]
+why = "Source changes vs _bmad/custom overrides vs coached doc."
+topic = "toolsmith/shapes"
+
+[[routes]]
+kind = "intent"
+when = "Compare overrides, rules or defaults"
+recommend = "bmad-eval"
+why = "Inspect and compare before editing."
+topic = "bmad-eval/evals"
