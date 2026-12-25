@@ -1,0 +1,27 @@
+[[entry]]
+id = 1
+type = "story"
+title = "Sauvegarder, restaurer et vérifier un dépôt Restic local"
+description = "Un client Restic réalise le cycle de sauvegarde et de vérification sur un dépôt local persistant. Les listings, lectures par plage et verrous respectent le contrat REST v2."
+verify = "Exécuter restic init, backup de 50 Mo, restore avec comparaison SHA-256 et check --read-data contre LocalFsBackend."
+covers = ["REQ-01", "REQ-02", "REQ-03", "REQ-04", "REQ-05", "REQ-06"]
+invariants = ["INV-1", "INV-2", "INV-3"]
+context = ["Architecture et Plan de Backup Distribué Multi-Cloud.md"]
+after = []
+hitl = false
+risk = "high"
+refine = true
+
+[[entry]]
+id = 2
+type = "story"
+title = "Purger un dépôt Restic sans incohérence"
+description = "Restic retire des snapshots et leurs objets avec forget --prune sans laisser de références incohérentes. Les opérations concurrentes préservent le catalogue SQLite."
+verify = "Exécuter restic forget --prune puis check --read-data, et vérifier que vingt opérations SQLite concurrentes terminent sans SQLITE_BUSY."
+covers = ["REQ-07", "REQ-08"]
+invariants = ["INV-1", "INV-3"]
+context = ["Architecture et Plan de Backup Distribué Multi-Cloud.md"]
+after = [1]
+hitl = false
+risk = "high"
+refine = true
