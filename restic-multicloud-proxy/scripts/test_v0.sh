@@ -2,6 +2,7 @@
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
@@ -9,14 +10,14 @@ sha256_file() {
 
 if [[ "${SKIP_CARGO_CHECKS:-0}" != "1" ]]; then
   echo "==> [v0] 1/5 cargo clippy"
-  cargo clippy --all-targets -- -D warnings
+  cargo clippy --all-targets --locked -- -D warnings
   echo "==> [v0] 2/5 cargo test"
-  cargo test
+  cargo test --locked
 fi
 
-command -v restic >/dev/null 2>&1 || { echo "ERROR: restic CLI required" >&2; exit 1; }
+command -v restic >/dev/null 2>&1 || { echo "ERROR: restic CLI required (install restic or run ./scripts/test_v0_docker.sh)" >&2; exit 1; }
 echo "==> [v0] 3/5 cargo build --bin restic-proxy"
-cargo build --bin restic-proxy
+cargo build --locked --bin restic-proxy
 
 TMP_DIR="$(mktemp -d)"; TMP_DIR="${TMP_DIR%/}"; PROXY_PID=""
 cleanup() {
@@ -31,7 +32,7 @@ cleanup() {
 trap cleanup EXIT
 
 start_proxy() {
-  ./target/debug/restic-proxy --config "$TMP_DIR/config.toml" --db-path "$TMP_DIR/catalog.db" --mock-root "$TMP_DIR/mock-clouds" --no-vault >>"$TMP_DIR/proxy.log" 2>&1 &
+  "$TARGET_DIR/debug/restic-proxy" --config "$TMP_DIR/config.toml" --db-path "$TMP_DIR/catalog.db" --mock-root "$TMP_DIR/mock-clouds" --no-vault >>"$TMP_DIR/proxy.log" 2>&1 &
   PROXY_PID=$!
   for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:19090/readyz >/dev/null 2>&1 && break; sleep 0.2; done
   curl -fsS http://127.0.0.1:19090/readyz >/dev/null

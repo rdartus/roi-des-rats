@@ -1,0 +1,8 @@
+/target
+/dev/data
+/dev/cache
+/dev/mock-clouds
+*.db
+*.db-shm
+*.db-wal
+.git
