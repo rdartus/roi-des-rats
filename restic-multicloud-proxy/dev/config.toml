@@ -1,0 +1,40 @@
+[server]
+bind_addr = "127.0.0.1:8080"
+metrics_addr = "127.0.0.1:9090"
+admin_addr = "127.0.0.1:9091"
+max_upload_size_mib = 160
+max_concurrent_rs_ops = 2
+range_direct_threshold_kib = 1024
+rclone_op_timeout_secs = 300
+emergency_restore_mode = false
+
+[cache]
+lru_dir = "./dev/cache/lru"
+lru_max_size_gib = 1.0
+staging_dir = "./dev/cache/staging"
+
+[repositories.critical]
+policy_mode = "HYBRID_RS"
+append_only = true
+primary_rs = { k = 4, m = 2, min_tier_a_shards = 2, prefer_parity_on_tier_a = true }
+fallback_rs = { k = 3, m = 3, min_tier_a_shards = 0 }
+
+[repositories.bulk]
+policy_mode = "TIER_B_RS"
+append_only = false
+primary_rs = { k = 4, m = 3, min_tier_a_shards = 0 }
+
+[[providers]]
+id = "mock-tier-a"
+tier = "A"
+max_concurrency = 4
+rate_limit_rps = 50.0
+tier_a_meta_reserve = 0.20
+
+[[accounts]]
+id = "mock-tier-a-1"
+provider_id = "mock-tier-a"
+rclone_remote = "mock_a1"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1

@@ -1,0 +1,148 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use anyhow::{Context, bail};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppConfig {
+    pub server: ServerConfig,
+    pub cache: CacheConfig,
+    #[serde(default)]
+    pub repositories: BTreeMap<String, RepositoryConfig>,
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
+    #[serde(default)]
+    pub accounts: Vec<AccountConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerConfig {
+    pub bind_addr: String,
+    pub metrics_addr: String,
+    #[serde(default = "d_admin")] pub admin_addr: String,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
+    #[serde(default = "d_upload")] pub max_upload_size_mib: u64,
+    #[serde(default = "d_rs_ops")] pub max_concurrent_rs_ops: usize,
+    #[serde(default = "d_range_kib")] pub range_direct_threshold_kib: u64,
+    #[serde(default = "d_timeout")] pub rclone_op_timeout_secs: u64,
+    #[serde(default)] pub emergency_restore_mode: bool,
+}
+
+impl ServerConfig {
+    pub fn max_upload_bytes(&self) -> u64 { self.max_upload_size_mib.saturating_mul(1024 * 1024) }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CacheConfig {
+    pub lru_dir: PathBuf,
+    #[serde(default = "d_lru")] pub lru_max_size_gib: f64,
+    pub staging_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepositoryConfig {
+    pub policy_mode: String,
+    #[serde(default)] pub append_only: bool,
+    pub primary_rs: RsConfig,
+    pub fallback_rs: Option<RsConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RsConfig {
+    pub k: i64,
+    pub m: i64,
+    #[serde(default)] pub min_tier_a_shards: i64,
+    #[serde(default = "d_true")] pub prefer_parity_on_tier_a: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub tier: String,
+    #[serde(default = "d_conc")] pub max_concurrency: i64,
+    #[serde(default = "d_rps")] pub rate_limit_rps: f64,
+    #[serde(default = "d_reserve")] pub tier_a_meta_reserve: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountConfig {
+    pub id: String,
+    pub provider_id: String,
+    pub rclone_remote: String,
+    #[serde(default)] pub rclone_base_path: String,
+    pub quota_total_bytes: i64,
+    pub max_file_size_bytes: Option<i64>,
+    pub monthly_egress_bytes: Option<i64>,
+    pub monthly_ingress_bytes: Option<i64>,
+    pub rolling_24h_egress_bytes: Option<i64>,
+    pub monthly_class_a_ops: Option<i64>,
+    pub monthly_class_b_ops: Option<i64>,
+    #[serde(default = "d_reset")] pub quota_reset_day: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProvidersFragment {
+    #[serde(default)] providers: Vec<ProviderConfig>,
+    #[serde(default)] accounts: Vec<AccountConfig>,
+}
+
+impl AppConfig {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            let dir = parent.join("providers.d");
+            if dir.is_dir() {
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+                    .collect();
+                entries.sort();
+                for f in entries {
+                    let s = std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?;
+                    let frag: ProvidersFragment = toml::from_str(&s).with_context(|| format!("parse {}", f.display()))?;
+                    cfg.providers.extend(frag.providers);
+                    cfg.accounts.extend(frag.accounts);
+                }
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.repositories.is_empty() { bail!("at least one repository is required"); }
+        for (id, r) in &self.repositories {
+            if !matches!(r.policy_mode.as_str(), "TIER_A_MIRROR" | "HYBRID_RS" | "TIER_B_RS") {
+                bail!("repo '{id}': invalid policy_mode '{}'", r.policy_mode);
+            }
+            if r.primary_rs.k < 1 || r.primary_rs.m < 0 { bail!("repo '{id}': invalid primary_rs"); }
+        }
+        let mut pids = HashSet::new();
+        for p in &self.providers {
+            if !matches!(p.tier.as_str(), "A" | "B") { bail!("provider '{}': invalid tier", p.id); }
+            if !pids.insert(p.id.as_str()) { bail!("duplicate provider '{}'", p.id); }
+        }
+        let (mut aids, mut remotes) = (HashSet::new(), HashSet::new());
+        for a in &self.accounts {
+            if !pids.contains(a.provider_id.as_str()) { bail!("account '{}' unknown provider '{}'", a.id, a.provider_id); }
+            if !(1..=28).contains(&a.quota_reset_day) { bail!("account '{}' quota_reset_day out of 1..=28", a.id); }
+            if !aids.insert(a.id.as_str()) { bail!("duplicate account '{}'", a.id); }
+            if !remotes.insert(a.rclone_remote.as_str()) { bail!("duplicate remote '{}'", a.rclone_remote); }
+        }
+        Ok(())
+    }
+}
+
+fn d_admin() -> String { "127.0.0.1:9091".to_owned() }
+fn d_upload() -> u64 { 160 }
+fn d_rs_ops() -> usize { 2 }
+fn d_range_kib() -> u64 { 1024 }
+fn d_timeout() -> u64 { 300 }
+fn d_lru() -> f64 { 3.0 }
+fn d_true() -> bool { true }
+fn d_conc() -> i64 { 2 }
+fn d_rps() -> f64 { 5.0 }
+fn d_reserve() -> f64 { 0.15 }
+fn d_reset() -> i64 { 1 }
