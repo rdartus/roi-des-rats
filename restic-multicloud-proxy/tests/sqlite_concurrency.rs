@@ -100,3 +100,115 @@ async fn restic_rest_v2_router_flow() {
 
     assert_eq!(app.oneshot(Request::builder().method(Method::DELETE).uri(format!("/bulk/data/{hash}")).body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn restic_locks_stay_local_and_follow_rest_v2() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = Arc::new(test_config(&tmp));
+    let db = Database::open(&tmp.path().join("catalog.db")).await.unwrap();
+    reconcile_config(&db, &cfg).await.unwrap();
+    let clouds_dir = tmp.path().join("clouds");
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(clouds_dir.clone()));
+    let st = AppState { db, storage, config: cfg, ready: Arc::new(AtomicBool::new(true)) };
+    let app = build_restic_router(st);
+
+    let lock = br#"{"time":"2026-12-26T10:00:00Z","exclusive":false}"#.to_vec();
+    let hash = hex::encode(Sha256::digest(&lock));
+    let wrong_hash = "0".repeat(64);
+    let expected_len = lock.len().to_string();
+
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::POST).uri(format!("/bulk/locks/{wrong_hash}")).body(Body::from(lock.clone())).unwrap()).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::POST).uri(format!("/bulk/locks/{hash}")).body(Body::from(lock.clone())).unwrap()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(!clouds_dir.exists(), "locks must never be written to StorageBackend");
+
+    let head = app.clone().oneshot(Request::builder().method(Method::HEAD).uri(format!("/bulk/locks/{hash}")).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some(expected_len.as_str()));
+
+    let get = app.clone().oneshot(Request::builder().method(Method::GET).uri(format!("/bulk/locks/{hash}")).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(&get.into_body().collect().await.unwrap().to_bytes()[..], &lock[..]);
+
+    let list_v2 = app.clone().oneshot(Request::builder().method(Method::GET).uri("/bulk/locks").header(header::ACCEPT, "application/vnd.x.restic.rest.v2").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(list_v2.status(), StatusCode::OK);
+    let body_v2: serde_json::Value = serde_json::from_slice(&list_v2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_v2[0]["name"], hash);
+    assert_eq!(body_v2[0]["size"], lock.len());
+
+    let list_v1 = app.clone().oneshot(Request::builder().method(Method::GET).uri("/bulk/locks/").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(list_v1.status(), StatusCode::OK);
+    let body_v1: serde_json::Value = serde_json::from_slice(&list_v1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_v1[0], hash);
+
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::DELETE).uri(format!("/bulk/locks/{hash}")).body(Body::empty()).unwrap()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.oneshot(Request::builder().method(Method::GET).uri(format!("/bulk/locks/{hash}")).body(Body::empty()).unwrap()).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn range_416_idempotency_and_append_only_enforcement() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp);
+    cfg.repositories.insert("critical".to_owned(), RepositoryConfig {
+        policy_mode: "HYBRID_RS".to_owned(),
+        append_only: true,
+        primary_rs: RsConfig { k: 4, m: 2, min_tier_a_shards: 2, prefer_parity_on_tier_a: true },
+        fallback_rs: None,
+    });
+    let cfg = Arc::new(cfg);
+    let db = Database::open(&tmp.path().join("catalog.db")).await.unwrap();
+    reconcile_config(&db, &cfg).await.unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(tmp.path().join("clouds")));
+    let st = AppState { db, storage, config: cfg, ready: Arc::new(AtomicBool::new(true)) };
+    let app = build_restic_router(st);
+
+    let pack = b"restic-pack-payload-for-range-and-idempotency".to_vec();
+    let hash = hex::encode(Sha256::digest(&pack));
+    let expected_len = pack.len().to_string();
+    let expected_cr = format!("bytes */{}", pack.len());
+
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::POST).uri(format!("/bulk/data/{hash}")).body(Body::from("tampered")).unwrap()).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::POST).uri(format!("/bulk/data/{hash}")).body(Body::from(pack.clone())).unwrap()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::POST).uri(format!("/bulk/data/{hash}")).body(Body::from(pack.clone())).unwrap()).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let head = app.clone().oneshot(Request::builder().method(Method::HEAD).uri(format!("/bulk/data/{hash}")).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some(expected_len.as_str()));
+
+    let oob = app.clone().oneshot(Request::builder().method(Method::GET).uri(format!("/bulk/data/{hash}")).header(header::RANGE, "bytes=9999-10000").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(oob.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()), Some(expected_cr.as_str()));
+
+    let full = app.clone().oneshot(Request::builder().method(Method::GET).uri(format!("/bulk/data/{hash}")).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(full.status(), StatusCode::OK);
+    assert_eq!(&full.into_body().collect().await.unwrap().to_bytes()[..], &pack[..]);
+
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::POST).uri(format!("/critical/data/{hash}")).body(Body::from(pack)).unwrap()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.oneshot(Request::builder().method(Method::DELETE).uri(format!("/critical/data/{hash}")).body(Body::empty()).unwrap()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+}

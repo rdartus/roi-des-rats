@@ -1,0 +1,83 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test-v0:
+    name: Clippy, Tests & E2E v0
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: restic-multicloud-proxy
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: restic-multicloud-proxy -> target
+
+      - name: Install restic CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends restic curl
+          restic version
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit & Integration tests
+        run: cargo test --locked
+
+      - name: E2E Test Gate v0 (restic)
+        env:
+          SKIP_CARGO_CHECKS: "1"
+        run: ./scripts/test_v0.sh
+
+  release-build:
+    name: Build Release Binary
+    needs: test-v0
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: restic-multicloud-proxy
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: restic-multicloud-proxy -> target
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin restic-proxy
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: restic-proxy-linux-x86_64
+          path: restic-multicloud-proxy/target/release/restic-proxy
+          retention-days: 14
