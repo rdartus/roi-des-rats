@@ -263,8 +263,7 @@ fn try_rs_placement(
     let mut a_iter = tier_a.into_iter();
     let mut b_iter = tier_b.into_iter();
 
-    let tier_b_first = (policy_mode == "TIER_B_RS" && min_tier_a == 0)
-        || (!prefer_parity_on_tier_a && min_tier_a == 0);
+    let tier_b_first = (!prefer_parity_on_tier_a || policy_mode == "TIER_B_RS") && min_tier_a == 0;
 
     if tier_b_first {
         for slot in &mut data_slots {
