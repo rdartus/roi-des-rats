@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_stream::stream;
 use axum::body::Body;
@@ -9,6 +10,7 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use futures_util::StreamExt;
 use futures_util::future::join_all;
+use moka::sync::Cache;
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -38,6 +40,8 @@ pub struct ObjectReader {
     codec: RsCodec,
     cache: Arc<DiskLruCache>,
     staging_dir: PathBuf,
+    range_direct_threshold_bytes: u64,
+    recent_direct_ranges: Cache<(i64, u64, u64), ()>,
     in_flight_fetches: Arc<DashMap<String, broadcast::Sender<FetchResult>>>,
 }
 
@@ -48,13 +52,20 @@ impl ObjectReader {
         codec: RsCodec,
         cache: Arc<DiskLruCache>,
         staging_dir: PathBuf,
+        range_direct_threshold_bytes: u64,
     ) -> Self {
+        let recent_direct_ranges = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(60))
+            .build();
         Self {
             db,
             storage,
             codec,
             cache,
             staging_dir,
+            range_direct_threshold_bytes,
+            recent_direct_ranges,
             in_flight_fetches: Arc::new(DashMap::new()),
         }
     }
@@ -137,8 +148,39 @@ impl ObjectReader {
             .filter_map(|s| usize::try_from(s.shard_index).ok().map(|idx| (idx, s)))
             .collect();
 
+        // Hybrid Range path: for small explicit Ranges (< threshold) not yet cached in LRU,
+        // try direct HTTP Range unless the exact same Range was retried within 60s (bitrot escalation).
+        let all_data_present = slices.iter().all(|sl| data_by_idx.contains_key(&sl.shard_index));
+        if range.is_some()
+            && eff_range.len() < self.range_direct_threshold_bytes
+            && all_data_present
+        {
+            let range_key = (obj.id, eff_range.start, eff_range.end);
+            let cached_paths: Vec<Option<PathBuf>> = slices
+                .iter()
+                .map(|sl| self.cache.get_path(&data_by_idx[&sl.shard_index].sha256))
+                .collect();
+            let all_cached = cached_paths.iter().all(Option::is_some);
+            if !all_cached {
+                if self.recent_direct_ranges.contains_key(&range_key) {
+                    self.recent_direct_ranges.invalidate(&range_key);
+                    tracing::warn!(
+                        object_id = obj.id,
+                        start = eff_range.start,
+                        end = eff_range.end,
+                        "range retried within 60s; escalating to full-shard SHA-256 verification and RS reconstruction"
+                    );
+                    return self.read_rs_degraded(obj, shards, k, m, shard_size as usize, &slices).await;
+                }
+                if let Some(bytes) = self.try_direct_range(&data_by_idx, &slices, &cached_paths).await {
+                    self.recent_direct_ranges.insert(range_key, ());
+                    return Ok(Body::from(bytes));
+                }
+            }
+        }
+
         // Fast path: all required data shards present, verified, and readable from LRU.
-        if slices.iter().all(|sl| data_by_idx.contains_key(&sl.shard_index)) {
+        if all_data_present {
             let fetch_futs = slices.iter().map(|sl| {
                 let sh = data_by_idx[&sl.shard_index];
                 self.fetch_shard_to_lru(sh)
@@ -188,6 +230,59 @@ impl ObjectReader {
 
         // Degraded RS path: fetch all surviving verified data + parity shards and reconstruct.
         self.read_rs_degraded(obj, shards, k, m, shard_size as usize, &slices).await
+    }
+
+    async fn try_direct_range(
+        &self,
+        data_by_idx: &HashMap<usize, &ShardWithAccountRow>,
+        slices: &[ShardSlice],
+        cached_paths: &[Option<PathBuf>],
+    ) -> Option<Vec<u8>> {
+        let total_len: usize = slices.iter().map(|sl| sl.len() as usize).sum();
+        let mut out = Vec::with_capacity(total_len);
+        for (sl, maybe_path) in slices.iter().zip(cached_paths) {
+            if let Some(path) = maybe_path {
+                let mut f = File::open(path).await.ok()?;
+                f.seek(SeekFrom::Start(sl.local_start)).await.ok()?;
+                let mut buf = vec![0u8; sl.len() as usize];
+                f.read_exact(&mut buf).await.ok()?;
+                out.extend_from_slice(&buf);
+                continue;
+            }
+            let sh = data_by_idx[&sl.shard_index];
+            let sub_range = ByteRange { start: sl.local_start, end: sl.local_end };
+            let rdata = match self.storage.get_range(&sh.account_ref(), &sh.remote_path, sub_range).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::debug!(remote = %sh.remote_path, error = %e, "direct hybrid range failed; falling back");
+                    return None;
+                }
+            };
+            if rdata.is_full_object {
+                if rdata.bytes.len() as u64 != sh.size_bytes as u64 {
+                    tracing::warn!(remote = %sh.remote_path, "200 OK full shard size mismatch during hybrid range");
+                    return None;
+                }
+                let actual_sha = hex::encode(Sha256::digest(&rdata.bytes));
+                if actual_sha != sh.sha256 {
+                    tracing::warn!(remote = %sh.remote_path, "200 OK full shard SHA-256 mismatch during hybrid range");
+                    return None;
+                }
+                let _ = self.cache.put_bytes(&sh.sha256, &rdata.bytes).await;
+                let (s, e) = (sl.local_start as usize, sl.local_end as usize);
+                if e >= rdata.bytes.len() || s > e {
+                    return None;
+                }
+                out.extend_from_slice(&rdata.bytes[s..=e]);
+            } else {
+                if rdata.bytes.len() as u64 != sl.len() {
+                    tracing::warn!(remote = %sh.remote_path, "direct range length mismatch");
+                    return None;
+                }
+                out.extend_from_slice(&rdata.bytes);
+            }
+        }
+        Some(out)
     }
 
     async fn read_rs_degraded(

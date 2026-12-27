@@ -25,6 +25,76 @@ impl Drop for StagingDirGuard {
     }
 }
 
+struct CancelShardInfo {
+    account_id: String,
+    account_ref: AccountRef,
+    remote_path: String,
+    size_bytes: i64,
+}
+
+struct UploadCancelGuard {
+    armed: bool,
+    db: Database,
+    storage: Arc<dyn StorageBackend>,
+    obj_id: i64,
+    was_unrecoverable: bool,
+    shards: Vec<CancelShardInfo>,
+}
+
+impl UploadCancelGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UploadCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let db = self.db.clone();
+        let storage = Arc::clone(&self.storage);
+        let obj_id = self.obj_id;
+        let was_unrecoverable = self.was_unrecoverable;
+        let shards = std::mem::take(&mut self.shards);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                for s in &shards {
+                    let _ = storage.delete_file(&s.account_ref, &s.remote_path).await;
+                }
+                if let Ok(mut tx) = db.begin_write().await {
+                    for s in &shards {
+                        let _ = sqlx::query(
+                            "UPDATE accounts SET quota_reserved_bytes = MAX(0, quota_reserved_bytes - ?) WHERE id = ?",
+                        )
+                        .bind(s.size_bytes)
+                        .bind(&s.account_id)
+                        .execute(&mut *tx)
+                        .await;
+                    }
+                    if was_unrecoverable {
+                        let _ = sqlx::query("DELETE FROM object_shards WHERE object_id = ? AND state = 'PENDING'")
+                            .bind(obj_id)
+                            .execute(&mut *tx)
+                            .await;
+                        let _ = sqlx::query("UPDATE objects SET state = 'UNRECOVERABLE', updated_at = ? WHERE id = ?")
+                            .bind(unix_now())
+                            .bind(obj_id)
+                            .execute(&mut *tx)
+                            .await;
+                    } else {
+                        let _ = sqlx::query("DELETE FROM objects WHERE id = ? AND state = 'UPLOADING'")
+                            .bind(obj_id)
+                            .execute(&mut *tx)
+                            .await;
+                    }
+                    let _ = tx.commit().await;
+                }
+            });
+        }
+    }
+}
+
 struct PreparedShard {
     index: usize,
     role: ShardRole,
@@ -273,6 +343,24 @@ impl ObjectWriter {
             (obj_id, was_unrecoverable, sids)
         };
 
+        // Arm cancellation guard so client aborts mid-upload release quota reservations and remove UPLOADING rows.
+        let mut cancel_guard = UploadCancelGuard {
+            armed: true,
+            db: self.db.clone(),
+            storage: Arc::clone(&self.storage),
+            obj_id,
+            was_unrecoverable,
+            shards: prepared
+                .iter()
+                .map(|s| CancelShardInfo {
+                    account_id: s.account_id.clone(),
+                    account_ref: s.account_ref.clone(),
+                    remote_path: s.remote_path.clone(),
+                    size_bytes: s.size_bytes as i64,
+                })
+                .collect(),
+        };
+
         // Upload all shards/replicas concurrently.
         let storage = Arc::clone(&self.storage);
         let upload_futs = prepared.iter().map(|s| {
@@ -298,6 +386,7 @@ impl ObjectWriter {
         }
 
         if let Some(err) = first_err {
+            cancel_guard.disarm();
             // Best-effort cleanup of already-uploaded remote shards.
             for idx in uploaded_indices {
                 let s = &prepared[idx];
@@ -333,6 +422,7 @@ impl ObjectWriter {
         }
 
         // Phase 2: COMMITTED + PRESENT + quota reservation -> managed_used_bytes.
+        cancel_guard.disarm();
         let cnow = unix_now();
         let mut tx = self.db.begin_write().await?;
         for (sid, s) in shard_ids.iter().zip(prepared.iter()) {

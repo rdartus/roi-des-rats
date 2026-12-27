@@ -59,6 +59,7 @@ impl AppState {
             codec,
             Arc::clone(&cache),
             config.cache.staging_dir.clone(),
+            config.server.range_direct_threshold_kib.saturating_mul(1024),
         ));
         Ok(Self { db, storage, config, ready, cache, writer, reader })
     }

@@ -559,7 +559,10 @@ async fn singleflight_deduplicates_and_survives_client_cancellation_without_leak
         delay_put: Arc::new(AtomicBool::new(false)),
         delay_get: Arc::new(AtomicBool::new(false)),
     });
-    let (st, app) = setup_app(&tmp, v1_config(&tmp, 5, 1024 * 1024 * 1024, 0.20), ctrl.clone()).await;
+    // Disable direct hybrid Range so this test exercises the Singleflight whole-shard-to-LRU path.
+    let mut cfg = v1_config(&tmp, 5, 1024 * 1024 * 1024, 0.20);
+    cfg.server.range_direct_threshold_kib = 0;
+    let (st, app) = setup_app(&tmp, cfg, ctrl.clone()).await;
 
     let pack = pseudo_random_bytes(4096, 777);
     let hash = hex::encode(Sha256::digest(&pack));

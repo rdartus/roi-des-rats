@@ -1,0 +1,125 @@
+[server]
+bind_addr = "0.0.0.0:8080"
+metrics_addr = "0.0.0.0:9090"
+admin_addr = "127.0.0.1:9091"
+max_upload_size_mib = 160
+max_concurrent_rs_ops = 2
+range_direct_threshold_kib = 1024
+rclone_op_timeout_secs = 300
+emergency_restore_mode = false
+
+[cache]
+lru_dir = "/var/cache/proxy/lru"
+lru_max_size_gib = 1.0
+staging_dir = "/var/cache/proxy/staging"
+
+[repositories.critical]
+policy_mode = "HYBRID_RS"
+append_only = true
+primary_rs = { k = 4, m = 2, min_tier_a_shards = 2, prefer_parity_on_tier_a = true }
+fallback_rs = { k = 3, m = 3, min_tier_a_shards = 0 }
+
+[repositories.bulk]
+policy_mode = "TIER_B_RS"
+append_only = false
+primary_rs = { k = 4, m = 3, min_tier_a_shards = 0 }
+
+[[providers]]
+id = "mock-tier-a-1"
+tier = "A"
+max_concurrency = 4
+rate_limit_rps = 50.0
+tier_a_meta_reserve = 0.20
+
+[[providers]]
+id = "mock-tier-a-2"
+tier = "A"
+max_concurrency = 4
+rate_limit_rps = 50.0
+tier_a_meta_reserve = 0.20
+
+[[providers]]
+id = "mock-tier-b-1"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[providers]]
+id = "mock-tier-b-2"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[providers]]
+id = "mock-tier-b-3"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[providers]]
+id = "mock-tier-b-4"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[providers]]
+id = "mock-tier-b-5"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[accounts]]
+id = "mock-tier-a-1-acct"
+provider_id = "mock-tier-a-1"
+rclone_remote = "mock_a1"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-a-2-acct"
+provider_id = "mock-tier-a-2"
+rclone_remote = "mock_a2"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-1-acct"
+provider_id = "mock-tier-b-1"
+rclone_remote = "mock_b1"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-2-acct"
+provider_id = "mock-tier-b-2"
+rclone_remote = "mock_b2"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-3-acct"
+provider_id = "mock-tier-b-3"
+rclone_remote = "mock_b3"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-4-acct"
+provider_id = "mock-tier-b-4"
+rclone_remote = "mock_b4"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-5-acct"
+provider_id = "mock-tier-b-5"
+rclone_remote = "mock_b5"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1

@@ -1,0 +1,52 @@
+services:
+  rclone-rcd:
+    image: rclone/rclone:1.76.1
+    environment:
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp/rclone-config
+      XDG_CACHE_HOME: /tmp/rclone-cache
+    command:
+      - rcd
+      - --rc-addr=:5572
+      - --rc-serve
+      - --rc-user=dev
+      - --rc-pass=devpass
+      - --config=/run/rclone/rclone.conf
+      - --cache-dir=/tmp/rclone-cache
+      - --retries=1
+      - --low-level-retries=3
+      - --rc-job-expire-duration=10m
+      - --buffer-size=8M
+      - --transfers=8
+    volumes:
+      - ./dev/rclone:/run/rclone:rw
+      - ./dev/mock-clouds:/mock-clouds:rw
+      - proxy-staging:/var/cache/proxy/staging:ro
+
+  restic-proxy:
+    build: .
+    command: ["--no-vault"]
+    depends_on:
+      - rclone-rcd
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+    environment:
+      RUST_LOG: info
+      PROXY_CONFIG_PATH: /etc/proxy/config/config.toml
+      RCLONE_RC_URL: http://rclone-rcd:5572
+      RCLONE_RC_USER: dev
+      RCLONE_RC_PASS: devpass
+      RCLONE_CONF_PATH: /run/rclone/rclone.conf
+      DB_PATH: /var/lib/proxy/db/catalog.db
+    volumes:
+      - ./dev/config.docker.toml:/etc/proxy/config/config.toml:ro
+      - ./dev/rclone:/run/rclone:rw
+      - proxy-db:/var/lib/proxy/db:rw
+      - proxy-lru:/var/cache/proxy/lru:rw
+      - proxy-staging:/var/cache/proxy/staging:rw
+
+volumes:
+  proxy-db:
+  proxy-lru:
+  proxy-staging:
