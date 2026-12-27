@@ -15,8 +15,8 @@ permissions:
   contents: read
 
 jobs:
-  test-v0:
-    name: Clippy, Tests & E2E v0 (Docker)
+  test-v1:
+    name: Clippy, Tests & E2E v0/v1 (Docker)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -47,7 +47,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-1.94-
 
-      - name: Run v0 Test Gate inside tester container
+      - name: Run v0 and v1 Test Gates inside tester container
         run: |
           mkdir -p "${RUNNER_TEMP}/cargo" "${RUNNER_TEMP}/target"
           docker run --rm \
@@ -58,11 +58,11 @@ jobs:
             -v "${GITHUB_WORKSPACE}/restic-multicloud-proxy:/app:ro" \
             -v "${RUNNER_TEMP}/cargo:/cargo" \
             -v "${RUNNER_TEMP}/target:/target" \
-            restic-proxy:tester ./scripts/test_v0.sh
+            restic-proxy:tester sh -c './scripts/test_v0.sh && SKIP_CARGO_CHECKS=1 ./scripts/test_v1.sh'
 
   docker-runtime:
     name: Build & Smoke-Test Runtime Image (distroless)
-    needs: test-v0
+    needs: test-v1
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:

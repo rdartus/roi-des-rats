@@ -15,7 +15,7 @@ use restic_proxy::storage::StorageBackend;
 use restic_proxy::storage::local_fs::LocalFsBackend;
 
 #[derive(Debug, Parser)]
-#[command(name = "restic-proxy", version, about = "Multi-cloud Restic REST v2 proxy (v0)")]
+#[command(name = "restic-proxy", version, about = "Multi-cloud Restic REST v2 proxy (v1)")]
 struct Cli {
     #[arg(long, env = "PROXY_CONFIG_PATH", default_value = "./dev/config.toml")]
     config: PathBuf,
@@ -45,11 +45,11 @@ async fn main() -> anyhow::Result<()> {
     storage.health_check().await.context("storage health check failed")?;
 
     let ready = Arc::new(AtomicBool::new(true));
-    let state = AppState { db: db.clone(), storage, config: Arc::clone(&config), ready: Arc::clone(&ready) };
+    let state = AppState::new(db.clone(), storage, Arc::clone(&config), Arc::clone(&ready))?;
 
     let restic_l = TcpListener::bind(&config.server.bind_addr).await?;
     let metrics_l = TcpListener::bind(&config.server.metrics_addr).await?;
-    tracing::info!(restic = %config.server.bind_addr, metrics = %config.server.metrics_addr, no_vault = cli.no_vault, "restic-proxy v0 started");
+    tracing::info!(restic = %config.server.bind_addr, metrics = %config.server.metrics_addr, no_vault = cli.no_vault, "restic-proxy v1 started");
 
     let (tx, _) = tokio::sync::broadcast::channel::<()>(1);
     let (mut rx1, mut rx2) = (tx.subscribe(), tx.subscribe());
@@ -67,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
     r1?;
     r2?;
     db.wal_checkpoint_truncate().await?;
-    tracing::info!("restic-proxy v0 stopped cleanly");
+    tracing::info!("restic-proxy v1 stopped cleanly");
     Ok(())
 }
 

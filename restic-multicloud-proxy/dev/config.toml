@@ -25,16 +25,101 @@ append_only = false
 primary_rs = { k = 4, m = 3, min_tier_a_shards = 0 }
 
 [[providers]]
-id = "mock-tier-a"
+id = "mock-tier-a-1"
 tier = "A"
 max_concurrency = 4
 rate_limit_rps = 50.0
 tier_a_meta_reserve = 0.20
 
+[[providers]]
+id = "mock-tier-a-2"
+tier = "A"
+max_concurrency = 4
+rate_limit_rps = 50.0
+tier_a_meta_reserve = 0.20
+
+[[providers]]
+id = "mock-tier-b-1"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[providers]]
+id = "mock-tier-b-2"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[providers]]
+id = "mock-tier-b-3"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[providers]]
+id = "mock-tier-b-4"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
+[[providers]]
+id = "mock-tier-b-5"
+tier = "B"
+max_concurrency = 4
+rate_limit_rps = 50.0
+
 [[accounts]]
-id = "mock-tier-a-1"
-provider_id = "mock-tier-a"
+id = "mock-tier-a-1-acct"
+provider_id = "mock-tier-a-1"
 rclone_remote = "mock_a1"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-a-2-acct"
+provider_id = "mock-tier-a-2"
+rclone_remote = "mock_a2"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-1-acct"
+provider_id = "mock-tier-b-1"
+rclone_remote = "mock_b1"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-2-acct"
+provider_id = "mock-tier-b-2"
+rclone_remote = "mock_b2"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-3-acct"
+provider_id = "mock-tier-b-3"
+rclone_remote = "mock_b3"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-4-acct"
+provider_id = "mock-tier-b-4"
+rclone_remote = "mock_b4"
+rclone_base_path = "restic-proxy"
+quota_total_bytes = 10737418240
+quota_reset_day = 1
+
+[[accounts]]
+id = "mock-tier-b-5-acct"
+provider_id = "mock-tier-b-5"
+rclone_remote = "mock_b5"
 rclone_base_path = "restic-proxy"
 quota_total_bytes = 10737418240
 quota_reset_day = 1

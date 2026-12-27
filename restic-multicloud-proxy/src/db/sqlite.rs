@@ -18,22 +18,36 @@ pub struct RepoRow {
     pub append_only: i64,
     pub primary_rs_k: i64,
     pub primary_rs_m: i64,
+    pub primary_min_tier_a: i64,
+    pub prefer_parity_on_tier_a: i64,
+    pub fallback_rs_k: Option<i64>,
+    pub fallback_rs_m: Option<i64>,
+    pub fallback_min_tier_a: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
-pub struct AccountRow {
+pub struct CandidateAccountRow {
     pub id: String,
     pub provider_id: String,
+    pub tier: String,
     pub rclone_remote: String,
     pub rclone_base_path: String,
     pub quota_total_bytes: i64,
     pub managed_used_bytes: i64,
+    pub remote_free_bytes: Option<i64>,
     pub quota_reserved_bytes: i64,
+    pub max_file_size_bytes: Option<i64>,
+    pub tier_a_meta_reserve: f64,
 }
 
-impl From<AccountRow> for AccountRef {
-    fn from(v: AccountRow) -> Self {
-        Self { id: v.id, provider_id: v.provider_id, rclone_remote: v.rclone_remote, rclone_base_path: v.rclone_base_path }
+impl From<&CandidateAccountRow> for AccountRef {
+    fn from(v: &CandidateAccountRow) -> Self {
+        Self {
+            id: v.id.clone(),
+            provider_id: v.provider_id.clone(),
+            rclone_remote: v.rclone_remote.clone(),
+            rclone_base_path: v.rclone_base_path.clone(),
+        }
     }
 }
 
@@ -42,14 +56,23 @@ pub struct ObjectRow {
     pub id: i64,
     pub sha256: String,
     pub size_bytes: i64,
+    pub storage_mode: String,
+    pub used_fallback_rs: i64,
+    pub rs_k: i64,
+    pub rs_m: i64,
+    pub shard_size_bytes: i64,
     pub state: String,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ShardWithAccountRow {
     pub shard_id: i64,
+    pub shard_index: i64,
+    pub shard_role: String,
     pub remote_path: String,
+    pub sha256: String,
     pub size_bytes: i64,
+    pub state: String,
     pub account_id: String,
     pub provider_id: String,
     pub rclone_remote: String,
@@ -116,37 +139,36 @@ impl Database {
 
     pub async fn get_repository(&self, repo_id: &str) -> Result<Option<RepoRow>, sqlx::Error> {
         sqlx::query_as::<_, RepoRow>(
-            "SELECT id, policy_mode, append_only, primary_rs_k, primary_rs_m FROM repositories WHERE id = ?"
+            "SELECT id, policy_mode, append_only, primary_rs_k, primary_rs_m, primary_min_tier_a, \
+             prefer_parity_on_tier_a, fallback_rs_k, fallback_rs_m, fallback_min_tier_a \
+             FROM repositories WHERE id = ?"
         ).bind(repo_id).fetch_optional(&self.read_pool).await
     }
 
-    pub async fn pick_active_account(&self, prefer_tier_a: bool) -> Result<Option<AccountRow>, sqlx::Error> {
-        let sql: &'static str = if prefer_tier_a {
-            "SELECT a.id, a.provider_id, a.rclone_remote, a.rclone_base_path, a.quota_total_bytes, a.managed_used_bytes, a.quota_reserved_bytes \
+    pub async fn list_active_candidates(&self) -> Result<Vec<CandidateAccountRow>, sqlx::Error> {
+        sqlx::query_as::<_, CandidateAccountRow>(
+            "SELECT a.id, a.provider_id, p.tier, a.rclone_remote, a.rclone_base_path, \
+             a.quota_total_bytes, a.managed_used_bytes, a.remote_free_bytes, a.quota_reserved_bytes, \
+             a.max_file_size_bytes, p.tier_a_meta_reserve \
              FROM accounts a JOIN providers p ON p.id = a.provider_id \
-             WHERE a.status = 'ACTIVE' AND p.status = 'ACTIVE' \
-             ORDER BY CASE WHEN p.tier = 'A' THEN 0 ELSE 1 END, (a.quota_total_bytes - a.managed_used_bytes - a.quota_reserved_bytes) DESC LIMIT 1"
-        } else {
-            "SELECT a.id, a.provider_id, a.rclone_remote, a.rclone_base_path, a.quota_total_bytes, a.managed_used_bytes, a.quota_reserved_bytes \
-             FROM accounts a JOIN providers p ON p.id = a.provider_id \
-             WHERE a.status = 'ACTIVE' AND p.status = 'ACTIVE' \
-             ORDER BY (a.quota_total_bytes - a.managed_used_bytes - a.quota_reserved_bytes) DESC LIMIT 1"
-        };
-        sqlx::query_as::<_, AccountRow>(sql).fetch_optional(&self.read_pool).await
+             WHERE a.status = 'ACTIVE' AND p.status = 'ACTIVE'"
+        ).fetch_all(&self.read_pool).await
     }
 
     pub async fn get_readable_object(&self, repo_id: &str, file_type: &str, object_name: &str) -> Result<Option<ObjectRow>, sqlx::Error> {
         sqlx::query_as::<_, ObjectRow>(
-            "SELECT id, sha256, size_bytes, state FROM objects WHERE repo_id = ? AND file_type = ? AND object_name = ? AND state IN ('COMMITTED', 'DEGRADED')"
+            "SELECT id, sha256, size_bytes, storage_mode, used_fallback_rs, rs_k, rs_m, shard_size_bytes, state \
+             FROM objects WHERE repo_id = ? AND file_type = ? AND object_name = ? AND state IN ('COMMITTED', 'DEGRADED')"
         ).bind(repo_id).bind(file_type).bind(object_name).fetch_optional(&self.read_pool).await
     }
 
-    pub async fn get_present_shard(&self, object_id: i64) -> Result<Option<ShardWithAccountRow>, sqlx::Error> {
+    pub async fn list_present_shards(&self, object_id: i64) -> Result<Vec<ShardWithAccountRow>, sqlx::Error> {
         sqlx::query_as::<_, ShardWithAccountRow>(
-            "SELECT s.id AS shard_id, s.remote_path, s.size_bytes, a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path \
+            "SELECT s.id AS shard_id, s.shard_index, s.shard_role, s.remote_path, s.sha256, s.size_bytes, s.state, \
+             a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path \
              FROM object_shards s JOIN accounts a ON a.id = s.account_id \
-             WHERE s.object_id = ? AND s.state = 'PRESENT' ORDER BY s.shard_index ASC LIMIT 1"
-        ).bind(object_id).fetch_optional(&self.read_pool).await
+             WHERE s.object_id = ? AND s.state = 'PRESENT' ORDER BY s.shard_index ASC"
+        ).bind(object_id).fetch_all(&self.read_pool).await
     }
 }
 

@@ -17,9 +17,9 @@ use restic_proxy::storage::{StorageBackend, local_fs::LocalFsBackend};
 fn test_config(tmp: &TempDir) -> AppConfig {
     let mut repositories = BTreeMap::new();
     repositories.insert("bulk".to_owned(), RepositoryConfig {
-        policy_mode: "TIER_B_RS".to_owned(),
+        policy_mode: "TIER_A_MIRROR".to_owned(),
         append_only: false,
-        primary_rs: RsConfig { k: 4, m: 3, min_tier_a_shards: 0, prefer_parity_on_tier_a: false },
+        primary_rs: RsConfig { k: 1, m: 0, min_tier_a_shards: 1, prefer_parity_on_tier_a: false },
         fallback_rs: None,
     });
     AppConfig {
@@ -75,7 +75,7 @@ async fn restic_rest_v2_router_flow() {
     let db = Database::open(&tmp.path().join("catalog.db")).await.unwrap();
     reconcile_config(&db, &cfg).await.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(tmp.path().join("clouds")));
-    let st = AppState { db, storage, config: cfg, ready: Arc::new(AtomicBool::new(true)) };
+    let st = AppState::new(db, storage, cfg, Arc::new(AtomicBool::new(true))).unwrap();
     let (app, metrics) = (build_restic_router(st.clone()), build_metrics_router(st));
 
     assert_eq!(metrics.oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::OK);
@@ -109,7 +109,7 @@ async fn restic_locks_stay_local_and_follow_rest_v2() {
     reconcile_config(&db, &cfg).await.unwrap();
     let clouds_dir = tmp.path().join("clouds");
     let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(clouds_dir.clone()));
-    let st = AppState { db, storage, config: cfg, ready: Arc::new(AtomicBool::new(true)) };
+    let st = AppState::new(db, storage, cfg, Arc::new(AtomicBool::new(true))).unwrap();
     let app = build_restic_router(st);
 
     let lock = br#"{"time":"2026-12-26T10:00:00Z","exclusive":false}"#.to_vec();
@@ -161,16 +161,16 @@ async fn range_416_idempotency_and_append_only_enforcement() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = test_config(&tmp);
     cfg.repositories.insert("critical".to_owned(), RepositoryConfig {
-        policy_mode: "HYBRID_RS".to_owned(),
+        policy_mode: "TIER_A_MIRROR".to_owned(),
         append_only: true,
-        primary_rs: RsConfig { k: 4, m: 2, min_tier_a_shards: 2, prefer_parity_on_tier_a: true },
+        primary_rs: RsConfig { k: 1, m: 0, min_tier_a_shards: 1, prefer_parity_on_tier_a: false },
         fallback_rs: None,
     });
     let cfg = Arc::new(cfg);
     let db = Database::open(&tmp.path().join("catalog.db")).await.unwrap();
     reconcile_config(&db, &cfg).await.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(tmp.path().join("clouds")));
-    let st = AppState { db, storage, config: cfg, ready: Arc::new(AtomicBool::new(true)) };
+    let st = AppState::new(db, storage, cfg, Arc::new(AtomicBool::new(true))).unwrap();
     let app = build_restic_router(st);
 
     let pack = b"restic-pack-payload-for-range-and-idempotency".to_vec();

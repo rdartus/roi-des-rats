@@ -57,9 +57,9 @@ lru_dir = "$TMP_DIR/cache/lru"
 lru_max_size_gib = 1.0
 staging_dir = "$TMP_DIR/cache/staging"
 [repositories.bulk]
-policy_mode = "TIER_B_RS"
+policy_mode = "TIER_A_MIRROR"
 append_only = false
-primary_rs = { k = 4, m = 3, min_tier_a_shards = 0 }
+primary_rs = { k = 1, m = 0, min_tier_a_shards = 1 }
 [[providers]]
 id = "mock-tier-a"
 tier = "A"
