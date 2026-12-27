@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqlitePool, Transaction};
+use crate::engine::quotas::{monthly_window_key, rolling_24h_cutoff_key};
 use crate::storage::AccountRef;
 
 #[derive(Debug, Clone)]
@@ -38,6 +40,23 @@ pub struct CandidateAccountRow {
     pub quota_reserved_bytes: i64,
     pub max_file_size_bytes: Option<i64>,
     pub tier_a_meta_reserve: f64,
+    pub monthly_egress_bytes: Option<i64>,
+    pub monthly_ingress_bytes: Option<i64>,
+    pub rolling_24h_egress_bytes: Option<i64>,
+    pub monthly_class_a_ops: Option<i64>,
+    pub monthly_class_b_ops: Option<i64>,
+    pub quota_reset_day: i64,
+    pub consecutive_errors: i64,
+    #[sqlx(default)]
+    pub monthly_bytes_uploaded: i64,
+    #[sqlx(default)]
+    pub monthly_bytes_downloaded: i64,
+    #[sqlx(default)]
+    pub monthly_ops_class_a: i64,
+    #[sqlx(default)]
+    pub monthly_ops_class_b: i64,
+    #[sqlx(default)]
+    pub rolling_24h_bytes_downloaded: i64,
 }
 
 impl From<&CandidateAccountRow> for AccountRef {
@@ -77,6 +96,7 @@ pub struct ShardWithAccountRow {
     pub provider_id: String,
     pub rclone_remote: String,
     pub rclone_base_path: String,
+    pub quota_reset_day: i64,
 }
 
 impl ShardWithAccountRow {
@@ -146,13 +166,84 @@ impl Database {
     }
 
     pub async fn list_active_candidates(&self) -> Result<Vec<CandidateAccountRow>, sqlx::Error> {
-        sqlx::query_as::<_, CandidateAccountRow>(
+        let now = unix_now();
+        let mut rows = sqlx::query_as::<_, CandidateAccountRow>(
             "SELECT a.id, a.provider_id, p.tier, a.rclone_remote, a.rclone_base_path, \
              a.quota_total_bytes, a.managed_used_bytes, a.remote_free_bytes, a.quota_reserved_bytes, \
-             a.max_file_size_bytes, p.tier_a_meta_reserve \
+             a.max_file_size_bytes, p.tier_a_meta_reserve, \
+             a.monthly_egress_bytes, a.monthly_ingress_bytes, a.rolling_24h_egress_bytes, \
+             a.monthly_class_a_ops, a.monthly_class_b_ops, a.quota_reset_day, a.consecutive_errors \
              FROM accounts a JOIN providers p ON p.id = a.provider_id \
-             WHERE a.status = 'ACTIVE' AND p.status = 'ACTIVE'"
-        ).fetch_all(&self.read_pool).await
+             WHERE (a.status = 'ACTIVE' OR (a.status = 'COOLDOWN' AND a.cooldown_until IS NOT NULL AND a.cooldown_until <= ?)) \
+             AND p.status = 'ACTIVE'",
+        )
+        .bind(now)
+        .fetch_all(&self.read_pool)
+        .await?;
+
+        self.populate_usage_windows(&mut rows, now).await?;
+        Ok(rows)
+    }
+
+    pub async fn list_accounts_usage_map(&self, account_ids: &[String]) -> Result<HashMap<String, CandidateAccountRow>, sqlx::Error> {
+        if account_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let now = unix_now();
+        let mut rows = sqlx::query_as::<_, CandidateAccountRow>(
+            "SELECT a.id, a.provider_id, p.tier, a.rclone_remote, a.rclone_base_path, \
+             a.quota_total_bytes, a.managed_used_bytes, a.remote_free_bytes, a.quota_reserved_bytes, \
+             a.max_file_size_bytes, p.tier_a_meta_reserve, \
+             a.monthly_egress_bytes, a.monthly_ingress_bytes, a.rolling_24h_egress_bytes, \
+             a.monthly_class_a_ops, a.monthly_class_b_ops, a.quota_reset_day, a.consecutive_errors \
+             FROM accounts a JOIN providers p ON p.id = a.provider_id",
+        )
+        .fetch_all(&self.read_pool)
+        .await?;
+        rows.retain(|r| account_ids.iter().any(|id| id == &r.id));
+        self.populate_usage_windows(&mut rows, now).await?;
+        Ok(rows.into_iter().map(|r| (r.id.clone(), r)).collect())
+    }
+
+    async fn populate_usage_windows(&self, rows: &mut [CandidateAccountRow], now: i64) -> Result<(), sqlx::Error> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let monthly_rows: Vec<(String, String, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT account_id, window_key, bytes_uploaded, bytes_downloaded, ops_class_a, ops_class_b \
+             FROM account_usage_windows WHERE window_type = 'MONTHLY'",
+        )
+        .fetch_all(&self.read_pool)
+        .await?;
+        let mut monthly_map: HashMap<(String, String), (i64, i64, i64, i64)> = HashMap::with_capacity(monthly_rows.len());
+        for (aid, wkey, up, down, oa, ob) in monthly_rows {
+            monthly_map.insert((aid, wkey), (up, down, oa, ob));
+        }
+
+        let cutoff_24h = rolling_24h_cutoff_key(now);
+        let rolling_rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT account_id, COALESCE(SUM(bytes_downloaded), 0) \
+             FROM account_usage_windows WHERE window_type = 'HOURLY' AND window_key >= ? \
+             GROUP BY account_id",
+        )
+        .bind(&cutoff_24h)
+        .fetch_all(&self.read_pool)
+        .await?;
+        let rolling_map: HashMap<String, i64> = rolling_rows.into_iter().collect();
+
+        for row in rows.iter_mut() {
+            let mkey = monthly_window_key(now, row.quota_reset_day);
+            if let Some(&(up, down, oa, ob)) = monthly_map.get(&(row.id.clone(), mkey)) {
+                row.monthly_bytes_uploaded = up;
+                row.monthly_bytes_downloaded = down;
+                row.monthly_ops_class_a = oa;
+                row.monthly_ops_class_b = ob;
+            }
+            if let Some(&r24) = rolling_map.get(&row.id) {
+                row.rolling_24h_bytes_downloaded = r24;
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_readable_object(&self, repo_id: &str, file_type: &str, object_name: &str) -> Result<Option<ObjectRow>, sqlx::Error> {
@@ -165,7 +256,7 @@ impl Database {
     pub async fn list_present_shards(&self, object_id: i64) -> Result<Vec<ShardWithAccountRow>, sqlx::Error> {
         sqlx::query_as::<_, ShardWithAccountRow>(
             "SELECT s.id AS shard_id, s.shard_index, s.shard_role, s.remote_path, s.sha256, s.size_bytes, s.state, \
-             a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path \
+             a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path, a.quota_reset_day \
              FROM object_shards s JOIN accounts a ON a.id = s.account_id \
              WHERE s.object_id = ? AND s.state = 'PRESENT' ORDER BY s.shard_index ASC"
         ).bind(object_id).fetch_all(&self.read_pool).await

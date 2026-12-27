@@ -1,5 +1,6 @@
-use axum::{Router, extract::DefaultBodyLimit, routing::{get, post}};
+use axum::{Router, extract::DefaultBodyLimit, middleware, routing::{get, post}};
 use tower_http::trace::TraceLayer;
+use crate::api::auth::auth_middleware;
 use crate::api::handlers::{self, AppState, create_repo, delete_config, delete_object, get_config, get_object, head_config, head_object, list_objects, post_config, post_object};
 
 pub fn build_restic_router(state: AppState) -> Router {
@@ -11,6 +12,7 @@ pub fn build_restic_router(state: AppState) -> Router {
         .route("/{repo}/{file_type}", get(list_objects))
         .route("/{repo}/{file_type}/", get(list_objects))
         .route("/{repo}/{file_type}/{name}", get(get_object).head(head_object).post(post_object).delete(delete_object))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .layer(DefaultBodyLimit::max(max_body))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

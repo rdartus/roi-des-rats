@@ -19,9 +19,10 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::api::range::{ShardSlice, map_range_to_shards};
-use crate::db::sqlite::{Database, ObjectRow, ShardWithAccountRow};
+use crate::db::sqlite::{Database, ObjectRow, ShardWithAccountRow, unix_now};
 use crate::engine::cache::DiskLruCache;
 use crate::engine::codec::RsCodec;
+use crate::engine::quotas::{QuotaPolicy, UsageDelta, is_read_hard_blocked, read_quota_ratio, record_usage};
 use crate::error::{ProxyError, ProxyResult};
 use crate::storage::{ByteRange, StorageBackend};
 
@@ -41,6 +42,7 @@ pub struct ObjectReader {
     cache: Arc<DiskLruCache>,
     staging_dir: PathBuf,
     range_direct_threshold_bytes: u64,
+    quota_policy: QuotaPolicy,
     recent_direct_ranges: Cache<(i64, u64, u64), ()>,
     in_flight_fetches: Arc<DashMap<String, broadcast::Sender<FetchResult>>>,
 }
@@ -53,6 +55,7 @@ impl ObjectReader {
         cache: Arc<DiskLruCache>,
         staging_dir: PathBuf,
         range_direct_threshold_bytes: u64,
+        quota_policy: QuotaPolicy,
     ) -> Self {
         let recent_direct_ranges = Cache::builder()
             .max_capacity(10_000)
@@ -65,6 +68,7 @@ impl ObjectReader {
             cache,
             staging_dir,
             range_direct_threshold_bytes,
+            quota_policy,
             recent_direct_ranges,
             in_flight_fetches: Arc::new(DashMap::new()),
         }
@@ -91,8 +95,14 @@ impl ObjectReader {
     }
 
     async fn read_mirror(&self, shards: &[ShardWithAccountRow], range: Option<ByteRange>) -> ProxyResult<Body> {
+        let ordered_shards = self.prioritize_read_shards(shards).await;
+        if ordered_shards.is_empty() {
+            return Err(ProxyError::ServiceUnavailable(
+                "all mirror replicas are blocked by egress quota".to_owned(),
+            ));
+        }
         let mut last_err = None;
-        for shard in shards {
+        for shard in ordered_shards {
             for attempt in 0..2 {
                 let path = match self.fetch_shard_to_lru(shard).await {
                     Ok(p) => p,
@@ -127,6 +137,36 @@ impl ObjectReader {
         )))
     }
 
+    async fn prioritize_read_shards<'a>(&self, shards: &'a [ShardWithAccountRow]) -> Vec<&'a ShardWithAccountRow> {
+        if self.quota_policy.emergency_restore_mode {
+            return shards.iter().collect();
+        }
+        let acct_ids: Vec<String> = shards.iter().map(|s| s.account_id.clone()).collect();
+        let Ok(usage_map) = self.db.list_accounts_usage_map(&acct_ids).await else {
+            return shards.iter().collect();
+        };
+        let mut eligible: Vec<(&ShardWithAccountRow, bool, f64)> = Vec::new();
+        for s in shards {
+            if self.cache.get_path(&s.sha256).is_some() {
+                eligible.push((s, false, 0.0));
+                continue;
+            }
+            if let Some(c) = usage_map.get(&s.account_id) {
+                if is_read_hard_blocked(c, s.size_bytes, &self.quota_policy) {
+                    tracing::warn!(account_id = %s.account_id, shard_id = s.shard_id, "skipping shard read due to egress hard quota");
+                    continue;
+                }
+                let ratio = read_quota_ratio(c, s.size_bytes);
+                let above_soft = ratio >= self.quota_policy.soft_limit_ratio;
+                eligible.push((s, above_soft, ratio));
+            } else {
+                eligible.push((s, false, 0.0));
+            }
+        }
+        eligible.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+        eligible.into_iter().map(|(s, _, _)| s).collect()
+    }
+
     async fn read_rs(
         &self,
         obj: &ObjectRow,
@@ -151,9 +191,29 @@ impl ObjectReader {
         // Hybrid Range path: for small explicit Ranges (< threshold) not yet cached in LRU,
         // try direct HTTP Range unless the exact same Range was retried within 60s (bitrot escalation).
         let all_data_present = slices.iter().all(|sl| data_by_idx.contains_key(&sl.shard_index));
+        let usage_map = if self.quota_policy.emergency_restore_mode {
+            None
+        } else {
+            let ids: Vec<String> = shards.iter().map(|s| s.account_id.clone()).collect();
+            self.db.list_accounts_usage_map(&ids).await.ok()
+        };
+        let fast_data_allowed = all_data_present
+            && slices.iter().all(|sl| {
+                let sh = data_by_idx[&sl.shard_index];
+                if self.cache.get_path(&sh.sha256).is_some() {
+                    return true;
+                }
+                match &usage_map {
+                    Some(m) => m
+                        .get(&sh.account_id)
+                        .is_none_or(|c| !is_read_hard_blocked(c, sl.len() as i64, &self.quota_policy)),
+                    None => true,
+                }
+            });
+
         if range.is_some()
             && eff_range.len() < self.range_direct_threshold_bytes
-            && all_data_present
+            && fast_data_allowed
         {
             let range_key = (obj.id, eff_range.start, eff_range.end);
             let cached_paths: Vec<Option<PathBuf>> = slices
@@ -180,7 +240,7 @@ impl ObjectReader {
         }
 
         // Fast path: all required data shards present, verified, and readable from LRU.
-        if all_data_present {
+        if fast_data_allowed {
             let fetch_futs = slices.iter().map(|sl| {
                 let sh = data_by_idx[&sl.shard_index];
                 self.fetch_shard_to_lru(sh)
@@ -258,6 +318,15 @@ impl ObjectReader {
                     return None;
                 }
             };
+            let dl_len = rdata.bytes.len() as i64;
+            let _ = record_usage(
+                &self.db,
+                &sh.account_id,
+                sh.quota_reset_day,
+                unix_now(),
+                UsageDelta { bytes_uploaded: 0, bytes_downloaded: dl_len, ops_class_a: 0, ops_class_b: 1 },
+            )
+            .await;
             if rdata.is_full_object {
                 if rdata.bytes.len() as u64 != sh.size_bytes as u64 {
                     tracing::warn!(remote = %sh.remote_path, "200 OK full shard size mismatch during hybrid range");
@@ -294,7 +363,8 @@ impl ObjectReader {
         shard_size: usize,
         slices: &[ShardSlice],
     ) -> ProxyResult<Body> {
-        let fetch_futs = shards.iter().map(|s| async move {
+        let candidate_shards = self.prioritize_read_shards(shards).await;
+        let fetch_futs = candidate_shards.iter().copied().map(|s| async move {
             let res = self.fetch_shard_to_lru(s).await;
             (s, res)
         });
@@ -410,11 +480,14 @@ impl ObjectReader {
                 vac.insert(tx.clone());
 
                 let in_flight = Arc::clone(&self.in_flight_fetches);
+                let db = self.db.clone();
                 let storage = Arc::clone(&self.storage);
                 let cache = Arc::clone(&self.cache);
                 let staging_dir = self.staging_dir.clone();
                 let key = shard.sha256.clone();
                 let expected_size = shard.size_bytes as u64;
+                let account_id = shard.account_id.clone();
+                let quota_reset_day = shard.quota_reset_day;
                 let account_ref = shard.account_ref();
                 let remote_path = shard.remote_path.clone();
 
@@ -436,6 +509,20 @@ impl ObjectReader {
                             .get_file(&account_ref, &remote_path, &tmp_path)
                             .await
                             .map_err(|e| e.to_string())?;
+
+                        let _ = record_usage(
+                            &db,
+                            &account_id,
+                            quota_reset_day,
+                            unix_now(),
+                            UsageDelta {
+                                bytes_uploaded: 0,
+                                bytes_downloaded: expected_size as i64,
+                                ops_class_a: 0,
+                                ops_class_b: 1,
+                            },
+                        )
+                        .await;
 
                         verify_file_size_and_sha256(&tmp_path, expected_size, &key).await?;
 

@@ -16,7 +16,7 @@ use tower::ServiceExt;
 use restic_proxy::api::handlers::AppState;
 use restic_proxy::api::router::build_restic_router;
 use restic_proxy::config::{
-    AccountConfig, AppConfig, CacheConfig, ProviderConfig, RepositoryConfig, RsConfig, ServerConfig,
+    AccountConfig, AppConfig, CacheConfig, ProviderConfig, QuotasConfig, RepositoryConfig, RsConfig, ServerConfig,
 };
 use restic_proxy::db::reconcile::reconcile_config;
 use restic_proxy::db::sqlite::Database;
@@ -113,6 +113,7 @@ fn v1_config(tmp: &TempDir, num_tier_b: usize, tier_a_quota: i64, tier_a_reserve
             lru_max_size_gib: 1.0,
             staging_dir: tmp.path().join("staging"),
         },
+        quotas: QuotasConfig::default(),
         repositories,
         providers,
         accounts,

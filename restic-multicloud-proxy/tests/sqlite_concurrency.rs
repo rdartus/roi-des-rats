@@ -9,7 +9,7 @@ use tower::ServiceExt;
 
 use restic_proxy::api::handlers::AppState;
 use restic_proxy::api::router::{build_metrics_router, build_restic_router};
-use restic_proxy::config::{AccountConfig, AppConfig, CacheConfig, ProviderConfig, RepositoryConfig, RsConfig, ServerConfig};
+use restic_proxy::config::{AccountConfig, AppConfig, CacheConfig, ProviderConfig, QuotasConfig, RepositoryConfig, RsConfig, ServerConfig};
 use restic_proxy::db::reconcile::reconcile_config;
 use restic_proxy::db::sqlite::{Database, unix_now};
 use restic_proxy::storage::{StorageBackend, local_fs::LocalFsBackend};
@@ -29,6 +29,7 @@ fn test_config(tmp: &TempDir) -> AppConfig {
             range_direct_threshold_kib: 1024, rclone_op_timeout_secs: 30, emergency_restore_mode: false,
         },
         cache: CacheConfig { lru_dir: tmp.path().join("lru"), lru_max_size_gib: 1.0, staging_dir: tmp.path().join("staging") },
+        quotas: QuotasConfig::default(),
         repositories,
         providers: vec![ProviderConfig { id: "mock-a".to_owned(), tier: "A".to_owned(), max_concurrency: 4, rate_limit_rps: 50.0, tier_a_meta_reserve: 0.15 }],
         accounts: vec![AccountConfig {

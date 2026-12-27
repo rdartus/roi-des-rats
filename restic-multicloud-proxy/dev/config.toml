@@ -13,6 +13,12 @@ lru_dir = "./dev/cache/lru"
 lru_max_size_gib = 1.0
 staging_dir = "./dev/cache/staging"
 
+[quotas]
+soft_limit_ratio = 0.85
+hard_limit_ratio = 0.95
+background_job_budget_cap = 0.80
+heal_p2_budget_cap = 0.85
+
 [repositories.critical]
 policy_mode = "HYBRID_RS"
 append_only = true

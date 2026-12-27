@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,10 +14,14 @@ use uuid::Uuid;
 use crate::db::sqlite::{Database, ObjectRow, ShardWithAccountRow, unix_now};
 use crate::engine::codec::{RsCodec, ShardRole};
 use crate::engine::placement::{
-    PlacementError, metadata_remote_path, plan_data_placement, plan_metadata_placement, shard_remote_path,
+    PlacementError, metadata_remote_path, pick_failover_account, plan_data_placement,
+    plan_metadata_placement, shard_remote_path,
 };
+use crate::engine::quotas::{QuotaPolicy, UsageDelta, record_usage_in_tx};
 use crate::error::{ProxyError, ProxyResult};
-use crate::storage::{AccountRef, StorageBackend};
+use crate::storage::{AccountRef, StorageBackend, StorageError};
+
+const MAX_FAILOVER_ROUNDS: usize = 2;
 
 struct StagingDirGuard(PathBuf);
 impl Drop for StagingDirGuard {
@@ -100,6 +105,8 @@ struct PreparedShard {
     role: ShardRole,
     provider_id: String,
     account_id: String,
+    tier: String,
+    quota_reset_day: i64,
     account_ref: AccountRef,
     local_path: PathBuf,
     remote_path: String,
@@ -113,6 +120,7 @@ pub struct ObjectWriter {
     codec: RsCodec,
     staging_dir: PathBuf,
     max_upload_bytes: u64,
+    quota_policy: QuotaPolicy,
     in_flight_writes: Arc<DashMap<String, ()>>,
 }
 
@@ -123,6 +131,7 @@ impl ObjectWriter {
         codec: RsCodec,
         staging_dir: PathBuf,
         max_upload_bytes: u64,
+        quota_policy: QuotaPolicy,
     ) -> Self {
         Self {
             db,
@@ -130,6 +139,7 @@ impl ObjectWriter {
             codec,
             staging_dir,
             max_upload_bytes,
+            quota_policy,
             in_flight_writes: Arc::new(DashMap::new()),
         }
     }
@@ -172,16 +182,16 @@ impl ObjectWriter {
 
         let candidates = self.db.list_active_candidates().await?;
         let plan = if ft == "data" {
-            plan_data_placement(&repo_row, size, &candidates)
+            plan_data_placement(&repo_row, size, &candidates, &self.quota_policy)
         } else {
-            plan_metadata_placement(size, &candidates)
+            plan_metadata_placement(size, &candidates, &self.quota_policy)
         }
         .map_err(|e| match e {
             PlacementError::InsufficientCapacity(m) => ProxyError::ServiceUnavailable(m),
             PlacementError::InvalidPolicy(m) => ProxyError::Internal(m),
         })?;
 
-        let prepared: Vec<PreparedShard> = if plan.storage_mode == "RS" {
+        let mut prepared: Vec<PreparedShard> = if plan.storage_mode == "RS" {
             let (_shard_sz, encoded) = self
                 .codec
                 .encode_file_to_shards(&raw_path, size, plan.rs_k, plan.rs_m, &work_dir)
@@ -201,6 +211,8 @@ impl ObjectWriter {
                         role: tgt.role,
                         provider_id: tgt.account.provider_id.clone(),
                         account_id: tgt.account.id.clone(),
+                        tier: tgt.account.tier.clone(),
+                        quota_reset_day: tgt.account.quota_reset_day,
                         account_ref: (&tgt.account).into(),
                         local_path: enc.local_path,
                         remote_path,
@@ -223,6 +235,8 @@ impl ObjectWriter {
                         role: tgt.role,
                         provider_id: tgt.account.provider_id.clone(),
                         account_id: tgt.account.id.clone(),
+                        tier: tgt.account.tier.clone(),
+                        quota_reset_day: tgt.account.quota_reset_day,
                         account_ref: (&tgt.account).into(),
                         local_path: raw_path.clone(),
                         remote_path,
@@ -372,15 +386,165 @@ impl ObjectWriter {
         });
         let results = join_all(upload_futs).await;
 
-        let mut first_err = None;
+        let mut first_err: Option<StorageError> = None;
         let mut uploaded_indices = Vec::new();
+        let mut failed_shards: Vec<(usize, StorageError)> = Vec::new();
         for (idx, res) in results.into_iter().enumerate() {
             match res {
                 Ok(()) => uploaded_indices.push(idx),
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+                Err(StorageError::SidecarUnavailable(m)) => {
+                    // Never attempt failover on sidecar unavailability.
+                    first_err = Some(StorageError::SidecarUnavailable(m));
+                    break;
+                }
+                Err(e) => failed_shards.push((idx, e)),
+            }
+        }
+
+        if first_err.is_none() && !failed_shards.is_empty() {
+            let mut failed_providers: HashSet<String> = HashSet::new();
+            let mut failed_accounts: HashSet<String> = HashSet::new();
+            let is_metadata = ft != "data";
+            let min_tier_a = if plan.storage_mode == "RS" && !plan.used_fallback_rs {
+                usize::try_from(repo_row.primary_min_tier_a.max(0)).unwrap_or(0)
+            } else {
+                0
+            };
+
+            for (idx, initial_err) in failed_shards {
+                let mut cur_err = initial_err;
+                let mut succeeded = false;
+                for _round in 0..MAX_FAILOVER_ROUNDS {
+                    failed_providers.insert(prepared[idx].provider_id.clone());
+                    failed_accounts.insert(prepared[idx].account_id.clone());
+
+                    let fresh_candidates = match self.db.list_active_candidates().await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to refresh candidates for upload failover");
+                            break;
+                        }
+                    };
+
+                    let mut blocked_providers = failed_providers.clone();
+                    for (j, s) in prepared.iter().enumerate() {
+                        if j != idx {
+                            blocked_providers.insert(s.provider_id.clone());
+                        }
                     }
+
+                    let other_tier_a = prepared
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, s)| *j != idx && s.tier == "A")
+                        .count();
+                    let prefer_tier = if prepared[idx].tier == "A" { Some("A") } else { None };
+                    let require_tier = if (is_metadata && fresh_candidates.iter().any(|c| c.tier == "A"))
+                        || repo_row.policy_mode == "TIER_A_MIRROR"
+                        || (plan.storage_mode == "RS" && !plan.used_fallback_rs && other_tier_a < min_tier_a)
+                    {
+                        Some("A")
+                    } else {
+                        None
+                    };
+
+                    let Some(new_acct) = pick_failover_account(
+                        &fresh_candidates,
+                        &blocked_providers,
+                        &failed_accounts,
+                        prepared[idx].size_bytes as i64,
+                        prefer_tier,
+                        require_tier,
+                        is_metadata,
+                        &self.quota_policy,
+                    ) else {
+                        tracing::warn!(
+                            shard_index = prepared[idx].index,
+                            failed_provider = %prepared[idx].provider_id,
+                            error = %cur_err,
+                            "no eligible failover account available"
+                        );
+                        break;
+                    };
+
+                    tracing::warn!(
+                        shard_index = prepared[idx].index,
+                        old_account = %prepared[idx].account_id,
+                        new_account = %new_acct.id,
+                        error = %cur_err,
+                        "upload failed; failing over shard to replacement provider"
+                    );
+
+                    // Best-effort cleanup of failed remote target before reassigning.
+                    let _ = self
+                        .storage
+                        .delete_file(&prepared[idx].account_ref, &prepared[idx].remote_path)
+                        .await;
+
+                    let old_acct_id = prepared[idx].account_id.clone();
+                    let shard_id = shard_ids[idx];
+                    let sz_bytes = prepared[idx].size_bytes as i64;
+                    let tx_res = async {
+                        let mut tx = self.db.begin_write().await?;
+                        sqlx::query("UPDATE accounts SET quota_reserved_bytes = MAX(0, quota_reserved_bytes - ?) WHERE id = ?")
+                            .bind(sz_bytes)
+                            .bind(&old_acct_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query("UPDATE object_shards SET provider_id = ?, account_id = ? WHERE id = ?")
+                            .bind(&new_acct.provider_id)
+                            .bind(&new_acct.id)
+                            .bind(shard_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query("UPDATE accounts SET quota_reserved_bytes = quota_reserved_bytes + ? WHERE id = ?")
+                            .bind(sz_bytes)
+                            .bind(&new_acct.id)
+                            .execute(&mut *tx)
+                            .await?;
+                        tx.commit().await
+                    }
+                    .await;
+                    if let Err(e) = tx_res {
+                        tracing::warn!(error = %e, "failed to swap shard reservation during failover");
+                        break;
+                    }
+
+                    let new_ref: AccountRef = (&new_acct).into();
+                    prepared[idx].provider_id = new_acct.provider_id.clone();
+                    prepared[idx].account_id = new_acct.id.clone();
+                    prepared[idx].tier = new_acct.tier.clone();
+                    prepared[idx].quota_reset_day = new_acct.quota_reset_day;
+                    prepared[idx].account_ref = new_ref.clone();
+                    cancel_guard.shards[idx] = CancelShardInfo {
+                        account_id: new_acct.id.clone(),
+                        account_ref: new_ref.clone(),
+                        remote_path: prepared[idx].remote_path.clone(),
+                        size_bytes: sz_bytes,
+                    };
+
+                    match self
+                        .storage
+                        .put_file(&new_ref, &prepared[idx].local_path, &prepared[idx].remote_path)
+                        .await
+                    {
+                        Ok(()) => {
+                            uploaded_indices.push(idx);
+                            succeeded = true;
+                            break;
+                        }
+                        Err(StorageError::SidecarUnavailable(m)) => {
+                            cur_err = StorageError::SidecarUnavailable(m);
+                            break;
+                        }
+                        Err(e) => {
+                            cur_err = e;
+                        }
+                    }
+                }
+                if !succeeded {
+                    first_err = Some(cur_err);
+                    break;
                 }
             }
         }
@@ -421,7 +585,7 @@ impl ObjectWriter {
             return Err(ProxyError::Storage(err));
         }
 
-        // Phase 2: COMMITTED + PRESENT + quota reservation -> managed_used_bytes.
+        // Phase 2: COMMITTED + PRESENT + quota reservation -> managed_used_bytes + usage windows.
         cancel_guard.disarm();
         let cnow = unix_now();
         let mut tx = self.db.begin_write().await?;
@@ -440,6 +604,19 @@ impl ObjectWriter {
             .bind(&s.account_id)
             .execute(&mut *tx)
             .await?;
+            record_usage_in_tx(
+                &mut tx,
+                &s.account_id,
+                s.quota_reset_day,
+                cnow,
+                UsageDelta {
+                    bytes_uploaded: s.size_bytes as i64,
+                    bytes_downloaded: 0,
+                    ops_class_a: 1,
+                    ops_class_b: 0,
+                },
+            )
+            .await?;
         }
         sqlx::query("UPDATE objects SET state = 'COMMITTED', updated_at = ? WHERE id = ?")
             .bind(cnow)
@@ -451,9 +628,15 @@ impl ObjectWriter {
         Ok(StatusCode::OK)
     }
 
-    pub async fn delete_object(&self, repo: &str, ft: &str, name: &str) -> ProxyResult<StatusCode> {
+    pub async fn delete_object(
+        &self,
+        repo: &str,
+        ft: &str,
+        name: &str,
+        bypass_append_only: bool,
+    ) -> ProxyResult<StatusCode> {
         let r = self.db.get_repository(repo).await?.ok_or(ProxyError::NotFound)?;
-        if r.append_only != 0 {
+        if r.append_only != 0 && !bypass_append_only {
             return Err(ProxyError::Forbidden("repository is append_only".to_owned()));
         }
 
@@ -488,7 +671,7 @@ impl ObjectWriter {
                 .await?;
             let shards = sqlx::query_as::<_, ShardWithAccountRow>(
                 "SELECT s.id AS shard_id, s.shard_index, s.shard_role, s.remote_path, s.sha256, s.size_bytes, s.state, \
-                 a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path \
+                 a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path, a.quota_reset_day \
                  FROM object_shards s JOIN accounts a ON a.id = s.account_id WHERE s.object_id = ?",
             )
             .bind(obj.id)
@@ -502,6 +685,7 @@ impl ObjectWriter {
             self.storage.delete_file(&s.account_ref(), &s.remote_path).await?;
         }
 
+        let dnow = unix_now();
         let mut tx = self.db.begin_write().await?;
         for s in &shards {
             if s.state == "PRESENT" {
@@ -511,6 +695,14 @@ impl ObjectWriter {
                     .execute(&mut *tx)
                     .await?;
             }
+            record_usage_in_tx(
+                &mut tx,
+                &s.account_id,
+                s.quota_reset_day,
+                dnow,
+                UsageDelta { bytes_uploaded: 0, bytes_downloaded: 0, ops_class_a: 1, ops_class_b: 0 },
+            )
+            .await?;
         }
         sqlx::query("DELETE FROM objects WHERE id = ?").bind(obj_id).execute(&mut *tx).await?;
         tx.commit().await?;

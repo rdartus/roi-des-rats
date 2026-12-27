@@ -76,11 +76,19 @@ pub struct DiskLruCache {
 
 impl DiskLruCache {
     pub fn open(lru_dir: PathBuf, max_bytes: u64) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&lru_dir).with_context(|| format!("create lru dir {}", lru_dir.display()))?;
+        let cache = Self { lru_dir, max_bytes, index: Mutex::new(LruIndex::default()) };
+        let _ = cache.reindex()?;
+        Ok(cache)
+    }
 
-        // Clean stale temp files and collect existing 2-level cached entries ordered by mtime.
+    /// Scans `lru_dir`, removes stale `.tmp.*` files, rebuilds the in-memory LRU index ordered by mtime,
+    /// evicts oldest entries if exceeding `max_bytes`, and returns `(file_count, total_bytes)`.
+    pub fn reindex(&self) -> anyhow::Result<(usize, u64)> {
+        std::fs::create_dir_all(&self.lru_dir)
+            .with_context(|| format!("create lru dir {}", self.lru_dir.display()))?;
+
         let mut discovered: Vec<(u128, String, u64)> = Vec::new();
-        for entry in std::fs::read_dir(&lru_dir)? {
+        for entry in std::fs::read_dir(&self.lru_dir)? {
             let entry = entry?;
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -122,7 +130,7 @@ impl DiskLruCache {
             index.order.insert((tick, key), size);
             index.total_bytes = index.total_bytes.saturating_add(size);
         }
-        while index.total_bytes > max_bytes {
+        while index.total_bytes > self.max_bytes {
             let Some(((oldest_tick, oldest_key), oldest_size)) = index.order.first_key_value().map(|(k, v)| (k.clone(), *v)) else {
                 break;
             };
@@ -132,11 +140,13 @@ impl DiskLruCache {
             evicted_keys.push(oldest_key);
         }
 
-        let cache = Self { lru_dir, max_bytes, index: Mutex::new(index) };
+        let count = index.entries.len();
+        let total = index.total_bytes;
+        *self.index.lock().unwrap_or_else(|e| e.into_inner()) = index;
         for k in evicted_keys {
-            let _ = std::fs::remove_file(cache.key_path_unchecked(&k));
+            let _ = std::fs::remove_file(self.key_path_unchecked(&k));
         }
-        Ok(cache)
+        Ok((count, total))
     }
 
     pub fn lru_dir(&self) -> &Path {

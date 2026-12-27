@@ -58,6 +58,7 @@ cat >"$TMP_DIR/docker-compose.yml" <<EOF
 services:
   rclone-rcd:
     image: rclone/rclone:1.76.1
+    user: "$(id -u):$(id -g)"
     environment:
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/rclone-config

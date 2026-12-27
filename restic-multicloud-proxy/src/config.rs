@@ -8,11 +8,32 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub cache: CacheConfig,
     #[serde(default)]
+    pub quotas: QuotasConfig,
+    #[serde(default)]
     pub repositories: BTreeMap<String, RepositoryConfig>,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuotasConfig {
+    #[serde(default = "d_soft_limit")] pub soft_limit_ratio: f64,
+    #[serde(default = "d_hard_limit")] pub hard_limit_ratio: f64,
+    #[serde(default = "d_bg_cap")] pub background_job_budget_cap: f64,
+    #[serde(default = "d_heal_p2_cap")] pub heal_p2_budget_cap: f64,
+}
+
+impl Default for QuotasConfig {
+    fn default() -> Self {
+        Self {
+            soft_limit_ratio: d_soft_limit(),
+            hard_limit_ratio: d_hard_limit(),
+            background_job_budget_cap: d_bg_cap(),
+            heal_p2_budget_cap: d_heal_p2_cap(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,6 +133,18 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if !(self.quotas.soft_limit_ratio > 0.0
+            && self.quotas.soft_limit_ratio <= self.quotas.hard_limit_ratio
+            && self.quotas.hard_limit_ratio <= 1.0)
+        {
+            bail!("invalid quotas soft/hard limit ratios: require 0 < soft_limit_ratio <= hard_limit_ratio <= 1.0");
+        }
+        if !(self.quotas.background_job_budget_cap > 0.0 && self.quotas.background_job_budget_cap <= 1.0) {
+            bail!("invalid quotas.background_job_budget_cap: require 0 < cap <= 1.0");
+        }
+        if !(self.quotas.heal_p2_budget_cap > 0.0 && self.quotas.heal_p2_budget_cap <= 1.0) {
+            bail!("invalid quotas.heal_p2_budget_cap: require 0 < cap <= 1.0");
+        }
         if self.repositories.is_empty() { bail!("at least one repository is required"); }
         for (id, r) in &self.repositories {
             if !matches!(r.policy_mode.as_str(), "TIER_A_MIRROR" | "HYBRID_RS" | "TIER_B_RS") {
@@ -146,3 +179,7 @@ fn d_conc() -> i64 { 2 }
 fn d_rps() -> f64 { 5.0 }
 fn d_reserve() -> f64 { 0.15 }
 fn d_reset() -> i64 { 1 }
+fn d_soft_limit() -> f64 { 0.85 }
+fn d_hard_limit() -> f64 { 0.95 }
+fn d_bg_cap() -> f64 { 0.80 }
+fn d_heal_p2_cap() -> f64 { 0.85 }

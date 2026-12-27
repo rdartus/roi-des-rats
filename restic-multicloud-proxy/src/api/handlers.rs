@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_stream::try_stream;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -11,11 +11,13 @@ use futures_util::TryStreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::api::auth::{AuthContext, AuthRole, AuthState};
 use crate::api::range::{RangeError, content_range_header, parse_range_header};
 use crate::config::AppConfig;
 use crate::db::sqlite::{Database, ListEntryRow, unix_now};
 use crate::engine::cache::DiskLruCache;
 use crate::engine::codec::RsCodec;
+use crate::engine::quotas::QuotaPolicy;
 use crate::engine::reader::ObjectReader;
 use crate::engine::writer::ObjectWriter;
 use crate::error::{ProxyError, ProxyResult};
@@ -31,6 +33,7 @@ pub struct AppState {
     pub storage: Arc<dyn StorageBackend>,
     pub config: Arc<AppConfig>,
     pub ready: Arc<AtomicBool>,
+    pub auth: Arc<AuthState>,
     pub cache: Arc<DiskLruCache>,
     pub writer: Arc<ObjectWriter>,
     pub reader: Arc<ObjectReader>,
@@ -43,15 +46,27 @@ impl AppState {
         config: Arc<AppConfig>,
         ready: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
+        Self::with_auth(db, storage, config, ready, Arc::new(AuthState::disabled()))
+    }
+
+    pub fn with_auth(
+        db: Database,
+        storage: Arc<dyn StorageBackend>,
+        config: Arc<AppConfig>,
+        ready: Arc<AtomicBool>,
+        auth: Arc<AuthState>,
+    ) -> anyhow::Result<Self> {
         let lru_max_bytes = (config.cache.lru_max_size_gib.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
         let cache = Arc::new(DiskLruCache::open(config.cache.lru_dir.clone(), lru_max_bytes)?);
         let codec = RsCodec::new(config.server.max_concurrent_rs_ops);
+        let quota_policy = QuotaPolicy::from_config(&config);
         let writer = Arc::new(ObjectWriter::new(
             db.clone(),
             Arc::clone(&storage),
             codec.clone(),
             config.cache.staging_dir.clone(),
             config.server.max_upload_bytes(),
+            quota_policy,
         ));
         let reader = Arc::new(ObjectReader::new(
             db.clone(),
@@ -60,8 +75,9 @@ impl AppState {
             Arc::clone(&cache),
             config.cache.staging_dir.clone(),
             config.server.range_direct_threshold_kib.saturating_mul(1024),
+            quota_policy,
         ));
-        Ok(Self { db, storage, config, ready, cache, writer, reader })
+        Ok(Self { db, storage, config, ready, auth, cache, writer, reader })
     }
 }
 
@@ -133,8 +149,13 @@ pub async fn get_config(State(st): State<AppState>, Path(repo): Path<String>, h:
 pub async fn post_config(State(st): State<AppState>, Path(repo): Path<String>, body: Body) -> ProxyResult<StatusCode> {
     put_obj(&st, &repo, "config", "config", body, true).await
 }
-pub async fn delete_config(State(st): State<AppState>, Path(repo): Path<String>) -> ProxyResult<StatusCode> {
-    del_obj(&st, &repo, "config", "config").await
+pub async fn delete_config(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    auth_ctx: Option<Extension<AuthContext>>,
+) -> ProxyResult<StatusCode> {
+    let bypass_append_only = matches!(auth_ctx, Some(Extension(AuthContext::Authenticated(AuthRole::Admin))));
+    del_obj(&st, &repo, "config", "config", bypass_append_only).await
 }
 
 pub async fn list_objects(State(st): State<AppState>, Path((repo, ft_raw)): Path<(String, String)>, h: HeaderMap) -> ProxyResult<Response> {
@@ -231,7 +252,11 @@ pub async fn post_object(State(st): State<AppState>, Path((repo, ft_raw, name)):
     put_obj(&st, &repo, ft.as_str(), &name, body, false).await
 }
 
-pub async fn delete_object(State(st): State<AppState>, Path((repo, ft_raw, name)): Path<(String, String, String)>) -> ProxyResult<StatusCode> {
+pub async fn delete_object(
+    State(st): State<AppState>,
+    Path((repo, ft_raw, name)): Path<(String, String, String)>,
+    auth_ctx: Option<Extension<AuthContext>>,
+) -> ProxyResult<StatusCode> {
     let ft = ResticType::parse(&ft_raw).ok_or(ProxyError::NotFound)?;
     if !valid_hex64(&name) { return Err(ProxyError::BadRequest("invalid hex name".to_owned())); }
     if ft == ResticType::Locks {
@@ -241,7 +266,8 @@ pub async fn delete_object(State(st): State<AppState>, Path((repo, ft_raw, name)
         tx.commit().await?;
         return if res.rows_affected() == 0 { Err(ProxyError::NotFound) } else { Ok(StatusCode::OK) };
     }
-    del_obj(&st, &repo, ft.as_str(), &name).await
+    let bypass_append_only = matches!(auth_ctx, Some(Extension(AuthContext::Authenticated(AuthRole::Admin))));
+    del_obj(&st, &repo, ft.as_str(), &name, bypass_append_only).await
 }
 
 fn head_resp(sz: u64) -> ProxyResult<Response> {
@@ -285,6 +311,6 @@ async fn put_obj(st: &AppState, repo: &str, ft: &str, name: &str, body: Body, is
     st.writer.put_object(repo, ft, name, body, is_config).await
 }
 
-async fn del_obj(st: &AppState, repo: &str, ft: &str, name: &str) -> ProxyResult<StatusCode> {
-    st.writer.delete_object(repo, ft, name).await
+async fn del_obj(st: &AppState, repo: &str, ft: &str, name: &str, bypass_append_only: bool) -> ProxyResult<StatusCode> {
+    st.writer.delete_object(repo, ft, name, bypass_append_only).await
 }
