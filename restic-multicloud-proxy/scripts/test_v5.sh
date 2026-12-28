@@ -15,6 +15,9 @@ run_restic() {
     restic "$@"
   else
     docker run --rm --network host \
+      -u "$(id -u):$(id -g)" \
+      -e HOME=/tmp \
+      -e XDG_CACHE_HOME=/tmp/restic-cache \
       -e RESTIC_REPOSITORY="$RESTIC_REPOSITORY" \
       -e RESTIC_PASSWORD="$RESTIC_PASSWORD" \
       -v "$TMP_DIR:$TMP_DIR" \
@@ -56,7 +59,7 @@ cleanup() {
     docker compose -p "$PROJECT" -f "$COMPOSE_FILE" logs >&2 || true
   fi
   docker compose -p "$PROJECT" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
-  rm -rf "$TMP_DIR"
+  rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -271,6 +274,7 @@ services:
 
   restic-proxy:
     image: $IMAGE_NAME
+    user: "$(id -u):$(id -g)"
     command: ["--no-vault"${extra_args}]
     depends_on:
       - rclone-rcd
@@ -395,7 +399,9 @@ grep -q 'id = "app-data"' "$TMP_DIR/recovery/targets.recovered.toml"
 
 # Run real standalone restore via distroless image with static restic bind-mounted.
 if ! RESTORE_OUT="$(docker run --rm --network host \
+  -u "$(id -u):$(id -g)" \
   -e HOME=/tmp \
+  -e XDG_CACHE_HOME=/tmp/restic-cache \
   -e RESTIC_PASSWORD="$RESTIC_PASSWORD" \
   -v "$RESTIC_BIN_TMP/restic:/usr/local/bin/restic:ro" \
   -v "$TMP_DIR/recovery:/recovery:ro" \

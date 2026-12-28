@@ -16,6 +16,9 @@ run_restic() {
     restic --cacert "$TMP_DIR/tls/ca.crt" "$@"
   else
     docker run --rm --network host \
+      -u "$(id -u):$(id -g)" \
+      -e HOME=/tmp \
+      -e XDG_CACHE_HOME=/tmp/restic-cache \
       -e RESTIC_REPOSITORY="$RESTIC_REPOSITORY" \
       -e RESTIC_PASSWORD="$RESTIC_PASSWORD" \
       -v "$TMP_DIR:$TMP_DIR" \
@@ -99,7 +102,7 @@ cleanup() {
     docker compose -p "$PROJECT" -f "$COMPOSE_FILE" logs >&2 || true
   fi
   docker compose -p "$PROJECT" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
-  rm -rf "$TMP_DIR"
+  rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -300,6 +303,7 @@ services:
 
   restic-proxy:
     image: $IMAGE_NAME
+    user: "$(id -u):$(id -g)"
     depends_on:
       - vault
       - rclone-rcd
@@ -326,7 +330,7 @@ services:
 EOF
 
 echo "==> [v6] Gate 1/4: Vault dev real + HCL policy + OAuth2 CAS conflict + --force-vault"
-docker compose -p "$PROJECT" -f "$COMPOSE_FILE" up -d vault rclone-rcd
+VAULT_SCOPED_TOKEN=placeholder docker compose -p "$PROJECT" -f "$COMPOSE_FILE" up -d vault rclone-rcd
 wait_vault
 
 vault_cli policy write backup-proxy /vault/policy/backup-proxy-policy.hcl >/dev/null

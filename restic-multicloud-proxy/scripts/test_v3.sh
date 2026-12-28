@@ -15,6 +15,9 @@ run_restic() {
     restic "$@"
   else
     docker run --rm --network host \
+      -u "$(id -u):$(id -g)" \
+      -e HOME=/tmp \
+      -e XDG_CACHE_HOME=/tmp/restic-cache \
       -e RESTIC_REPOSITORY="$RESTIC_REPOSITORY" \
       -e RESTIC_PASSWORD="$RESTIC_PASSWORD" \
       -v "$TMP_DIR:$TMP_DIR" \
@@ -42,7 +45,7 @@ cleanup() {
     docker compose -p "$PROJECT" -f "$TMP_DIR/docker-compose.yml" logs >&2 || true
   fi
   docker compose -p "$PROJECT" -f "$TMP_DIR/docker-compose.yml" down -v --remove-orphans >/dev/null 2>&1 || true
-  rm -rf "$TMP_DIR"
+  rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -272,6 +275,7 @@ services:
 
   restic-proxy:
     image: $IMAGE_NAME
+    user: "$(id -u):$(id -g)"
     command: ["--no-vault"]
     depends_on:
       - rclone-rcd
