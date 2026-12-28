@@ -122,6 +122,7 @@ fn v3_config(tmp: &TempDir, num_tier_b: usize, tier_a_quota: i64, emergency_rest
             staging_dir: tmp.path().join("staging"),
         },
         quotas: QuotasConfig::default(),
+        maintenance: Default::default(),
         repositories,
         providers,
         accounts,

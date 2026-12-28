@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
-use super::{AccountRef, BoxedByteStream, ByteRange, RangeData, RemoteEntry, RemoteQuota, StorageBackend, StorageError};
+use super::{AccountRef, BoxedByteStream, ByteRange, RangeData, RemoteConfigManager, RemoteEntry, RemoteQuota, StorageBackend, StorageError};
 
 const PATH_SEG_ENCODE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
@@ -497,6 +497,25 @@ impl StorageBackend for RcloneClient {
 
     async fn health_check(&self) -> Result<(), StorageError> {
         self.check_pid().await.map(|_| ())
+    }
+}
+
+#[async_trait]
+impl RemoteConfigManager for RcloneClient {
+    async fn config_dump(&self) -> Result<Value, StorageError> {
+        RcloneClient::config_dump(self).await
+    }
+
+    async fn config_create(&self, name: &str, remote_type: &str, parameters: Value) -> Result<(), StorageError> {
+        RcloneClient::config_create(self, name, remote_type, parameters).await
+    }
+
+    async fn config_update(&self, name: &str, parameters: Value) -> Result<(), StorageError> {
+        RcloneClient::config_update(self, name, parameters).await
+    }
+
+    async fn config_delete(&self, name: &str) -> Result<(), StorageError> {
+        RcloneClient::config_delete(self, name).await
     }
 }
 

@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -28,14 +28,25 @@ struct ProviderGate {
 }
 
 pub struct StorageLimiter {
-    gates: HashMap<String, ProviderGate>,
+    gates: DashMap<String, ProviderGate>,
     cooldowns: DashMap<String, Instant>,
     cooldown_duration: Duration,
 }
 
 impl StorageLimiter {
     pub fn new(providers: &[ProviderConfig], cooldown_duration: Duration) -> Self {
-        let mut gates = HashMap::with_capacity(providers.len());
+        let limiter = Self {
+            gates: DashMap::with_capacity(providers.len()),
+            cooldowns: DashMap::new(),
+            cooldown_duration,
+        };
+        limiter.sync_providers(providers);
+        limiter
+    }
+
+    /// Adds or updates concurrency semaphores and rate limiters for `providers`
+    /// without dropping existing active gates.
+    pub fn sync_providers(&self, providers: &[ProviderConfig]) {
         for p in providers {
             let conc = usize::try_from(p.max_concurrency.max(1)).unwrap_or(1);
             let rps = p.rate_limit_rps.max(0.01);
@@ -45,7 +56,7 @@ impl StorageLimiter {
             let quota = Quota::with_period(period)
                 .unwrap_or_else(|| Quota::per_second(NonZeroU32::MIN))
                 .allow_burst(burst);
-            gates.insert(
+            self.gates.insert(
                 p.id.clone(),
                 ProviderGate {
                     semaphore: Arc::new(Semaphore::new(conc)),
@@ -53,7 +64,6 @@ impl StorageLimiter {
                 },
             );
         }
-        Self { gates, cooldowns: DashMap::new(), cooldown_duration }
     }
 
     pub fn check_cooldown(&self, account_id: &str) -> Result<(), StorageError> {
@@ -77,16 +87,15 @@ impl StorageLimiter {
     }
 
     pub async fn acquire(&self, provider_id: &str) -> Result<Option<OwnedSemaphorePermit>, StorageError> {
-        let Some(gate) = self.gates.get(provider_id) else {
+        let Some(gate) = self.gates.get(provider_id).map(|g| (Arc::clone(&g.semaphore), Arc::clone(&g.rate_limiter))) else {
             return Ok(None);
         };
         let permit = gate
-            .semaphore
-            .clone()
+            .0
             .acquire_owned()
             .await
             .map_err(|_| StorageError::SidecarUnavailable("provider semaphore closed".to_owned()))?;
-        gate.rate_limiter.until_ready().await;
+        gate.1.until_ready().await;
         Ok(Some(permit))
     }
 }
@@ -108,6 +117,7 @@ pub struct LimitedStorageBackend {
     inner: Arc<dyn StorageBackend>,
     limiter: Arc<StorageLimiter>,
     db: Option<Database>,
+    suspend_error_threshold: AtomicI64,
 }
 
 impl LimitedStorageBackend {
@@ -121,7 +131,17 @@ impl LimitedStorageBackend {
             inner,
             limiter: Arc::new(StorageLimiter::new(providers, cooldown_duration)),
             db,
+            suspend_error_threshold: AtomicI64::new(5),
         }
+    }
+
+    pub fn with_suspend_threshold(self, threshold: i64) -> Self {
+        self.suspend_error_threshold.store(threshold.max(1), Ordering::Release);
+        self
+    }
+
+    pub fn set_suspend_threshold(&self, threshold: i64) {
+        self.suspend_error_threshold.store(threshold.max(1), Ordering::Release);
     }
 
     pub fn limiter(&self) -> Arc<StorageLimiter> {
@@ -169,7 +189,11 @@ impl LimitedStorageBackend {
                 Err(StorageError::RateLimited(m))
             }
             Err(StorageError::AuthFailed(m)) => {
-                self.increment_consecutive_errors(&account.id).await;
+                let threshold = self.suspend_error_threshold.load(Ordering::Acquire);
+                let new_errs = self.increment_consecutive_errors(&account.id).await;
+                if new_errs >= threshold && let Some(db) = &self.db {
+                    let _ = crate::maintenance::mark_account_suspended(db, &account.id, &m).await;
+                }
                 Err(StorageError::AuthFailed(m))
             }
             Err(StorageError::Backend(m)) => {
@@ -180,7 +204,7 @@ impl LimitedStorageBackend {
         }
     }
 
-    async fn increment_consecutive_errors(&self, account_id: &str) {
+    async fn increment_consecutive_errors(&self, account_id: &str) -> i64 {
         if let Some(db) = &self.db
             && let Ok(mut tx) = db.begin_write().await
         {
@@ -188,8 +212,17 @@ impl LimitedStorageBackend {
                 .bind(account_id)
                 .execute(&mut *tx)
                 .await;
+            let count: i64 = sqlx::query_scalar("SELECT consecutive_errors FROM accounts WHERE id = ?")
+                .bind(account_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
             let _ = tx.commit().await;
+            return count;
         }
+        0
     }
 }
 

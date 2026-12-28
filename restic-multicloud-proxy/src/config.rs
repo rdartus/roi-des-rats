@@ -10,11 +10,46 @@ pub struct AppConfig {
     #[serde(default)]
     pub quotas: QuotasConfig,
     #[serde(default)]
+    pub maintenance: MaintenanceConfig,
+    #[serde(default)]
     pub repositories: BTreeMap<String, RepositoryConfig>,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MaintenanceConfig {
+    #[serde(default = "d_scrub_interval_hours")] pub scrub_interval_hours: u64,
+    #[serde(default = "d_deep_scrub_budget_gib")] pub deep_scrub_monthly_budget_gib: f64,
+    #[serde(default = "d_keepalive_interval_days")] pub keepalive_interval_days: u64,
+    #[serde(default = "d_db_backup_interval_hours")] pub db_backup_interval_hours: u64,
+    #[serde(default = "d_db_backup_retention_count")] pub db_backup_retention_count: usize,
+    #[serde(default = "d_heal_max_parallel_jobs")] pub heal_max_parallel_jobs: usize,
+    #[serde(default = "d_scheduler_poll_ms")] pub scheduler_poll_interval_ms: u64,
+    #[serde(default = "d_drain_jitter_min")] pub drain_intra_provider_jitter_min_secs: u64,
+    #[serde(default = "d_drain_jitter_max")] pub drain_intra_provider_jitter_max_secs: u64,
+    #[serde(default = "d_suspend_threshold")] pub suspend_error_threshold: i64,
+    #[serde(default)] pub scrub_gc_dry_run: bool,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            scrub_interval_hours: d_scrub_interval_hours(),
+            deep_scrub_monthly_budget_gib: d_deep_scrub_budget_gib(),
+            keepalive_interval_days: d_keepalive_interval_days(),
+            db_backup_interval_hours: d_db_backup_interval_hours(),
+            db_backup_retention_count: d_db_backup_retention_count(),
+            heal_max_parallel_jobs: d_heal_max_parallel_jobs(),
+            scheduler_poll_interval_ms: d_scheduler_poll_ms(),
+            drain_intra_provider_jitter_min_secs: d_drain_jitter_min(),
+            drain_intra_provider_jitter_max_secs: d_drain_jitter_max(),
+            suspend_error_threshold: d_suspend_threshold(),
+            scrub_gc_dry_run: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,6 +180,18 @@ impl AppConfig {
         if !(self.quotas.heal_p2_budget_cap > 0.0 && self.quotas.heal_p2_budget_cap <= 1.0) {
             bail!("invalid quotas.heal_p2_budget_cap: require 0 < cap <= 1.0");
         }
+        if self.maintenance.heal_max_parallel_jobs < 1 {
+            bail!("invalid maintenance.heal_max_parallel_jobs: require >= 1");
+        }
+        if self.maintenance.deep_scrub_monthly_budget_gib < 0.0 {
+            bail!("invalid maintenance.deep_scrub_monthly_budget_gib: require >= 0.0");
+        }
+        if self.maintenance.drain_intra_provider_jitter_min_secs > self.maintenance.drain_intra_provider_jitter_max_secs {
+            bail!("invalid maintenance drain jitter bounds: min must be <= max");
+        }
+        if self.maintenance.suspend_error_threshold < 1 {
+            bail!("invalid maintenance.suspend_error_threshold: require >= 1");
+        }
         if self.repositories.is_empty() { bail!("at least one repository is required"); }
         for (id, r) in &self.repositories {
             if !matches!(r.policy_mode.as_str(), "TIER_A_MIRROR" | "HYBRID_RS" | "TIER_B_RS") {
@@ -183,3 +230,13 @@ fn d_soft_limit() -> f64 { 0.85 }
 fn d_hard_limit() -> f64 { 0.95 }
 fn d_bg_cap() -> f64 { 0.80 }
 fn d_heal_p2_cap() -> f64 { 0.85 }
+fn d_scrub_interval_hours() -> u64 { 24 }
+fn d_deep_scrub_budget_gib() -> f64 { 20.0 }
+fn d_keepalive_interval_days() -> u64 { 20 }
+fn d_db_backup_interval_hours() -> u64 { 6 }
+fn d_db_backup_retention_count() -> usize { 4 }
+fn d_heal_max_parallel_jobs() -> usize { 2 }
+fn d_scheduler_poll_ms() -> u64 { 1000 }
+fn d_drain_jitter_min() -> u64 { 30 }
+fn d_drain_jitter_max() -> u64 { 120 }
+fn d_suspend_threshold() -> i64 { 5 }

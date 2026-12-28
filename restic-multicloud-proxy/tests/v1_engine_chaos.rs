@@ -114,6 +114,7 @@ fn v1_config(tmp: &TempDir, num_tier_b: usize, tier_a_quota: i64, tier_a_reserve
             staging_dir: tmp.path().join("staging"),
         },
         quotas: QuotasConfig::default(),
+        maintenance: Default::default(),
         repositories,
         providers,
         accounts,

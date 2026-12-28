@@ -78,7 +78,7 @@ pub async fn recover_dirty_state(
         .bind(dedup_key)
         .bind(s.shard_id.to_string())
         .bind(payload)
-        .bind(now)
+        .bind(now + 10)
         .bind(now)
         .execute(&mut *tx)
         .await

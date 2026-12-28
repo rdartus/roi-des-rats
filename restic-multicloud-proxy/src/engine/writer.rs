@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use futures_util::future::join_all;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -649,62 +650,93 @@ impl ObjectWriter {
             in_flight.remove(&k);
         });
 
-        let (obj_id, shards) = {
-            let mut tx = self.db.begin_write().await?;
-            let obj = sqlx::query_as::<_, ObjectRow>(
-                "SELECT id, sha256, size_bytes, storage_mode, used_fallback_rs, rs_k, rs_m, shard_size_bytes, state \
-                 FROM objects WHERE repo_id = ? AND file_type = ? AND object_name = ?",
-            )
-            .bind(repo)
-            .bind(ft)
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(ProxyError::NotFound)?;
-            if obj.state == "UPLOADING" {
-                return Err(ProxyError::ServiceUnavailable("object uploading".to_owned()));
-            }
-            sqlx::query("UPDATE objects SET state = 'DELETING', updated_at = ? WHERE id = ?")
-                .bind(unix_now())
-                .bind(obj.id)
-                .execute(&mut *tx)
-                .await?;
-            let shards = sqlx::query_as::<_, ShardWithAccountRow>(
-                "SELECT s.id AS shard_id, s.shard_index, s.shard_role, s.remote_path, s.sha256, s.size_bytes, s.state, \
-                 a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path, a.quota_reset_day \
-                 FROM object_shards s JOIN accounts a ON a.id = s.account_id WHERE s.object_id = ?",
-            )
-            .bind(obj.id)
-            .fetch_all(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            (obj.id, shards)
-        };
-
-        for s in &shards {
-            self.storage.delete_file(&s.account_ref(), &s.remote_path).await?;
+        let mut tx = self.db.begin_write().await?;
+        let obj = sqlx::query_as::<_, ObjectRow>(
+            "SELECT id, sha256, size_bytes, storage_mode, used_fallback_rs, rs_k, rs_m, shard_size_bytes, state \
+             FROM objects WHERE repo_id = ? AND file_type = ? AND object_name = ?",
+        )
+        .bind(repo)
+        .bind(ft)
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ProxyError::NotFound)?;
+        if obj.state == "DELETING" {
+            return Err(ProxyError::NotFound);
+        }
+        if obj.state == "UPLOADING" {
+            return Err(ProxyError::ServiceUnavailable("object uploading".to_owned()));
         }
 
         let dnow = unix_now();
-        let mut tx = self.db.begin_write().await?;
+        let shards = sqlx::query_as::<_, ShardWithAccountRow>(
+            "SELECT s.id AS shard_id, s.shard_index, s.shard_role, s.remote_path, s.sha256, s.size_bytes, s.state, \
+             a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path, a.quota_reset_day \
+             FROM object_shards s JOIN accounts a ON a.id = s.account_id WHERE s.object_id = ?",
+        )
+        .bind(obj.id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if shards.is_empty() {
+            sqlx::query("DELETE FROM objects WHERE id = ?").bind(obj.id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(StatusCode::OK);
+        }
+
+        sqlx::query("UPDATE objects SET state = 'DELETING', updated_at = ? WHERE id = ?")
+            .bind(dnow)
+            .bind(obj.id)
+            .execute(&mut *tx)
+            .await?;
+
         for s in &shards {
-            if s.state == "PRESENT" {
+            if s.state == "PRESENT" || s.state == "MIGRATING" {
                 sqlx::query("UPDATE accounts SET managed_used_bytes = MAX(0, managed_used_bytes - ?) WHERE id = ?")
                     .bind(s.size_bytes)
                     .bind(&s.account_id)
                     .execute(&mut *tx)
                     .await?;
             }
-            record_usage_in_tx(
-                &mut tx,
-                &s.account_id,
-                s.quota_reset_day,
-                dnow,
-                UsageDelta { bytes_uploaded: 0, bytes_downloaded: 0, ops_class_a: 1, ops_class_b: 0 },
+            if s.state == "PENDING" {
+                sqlx::query("UPDATE accounts SET quota_reserved_bytes = MAX(0, quota_reserved_bytes - ?) WHERE id = ?")
+                    .bind(s.size_bytes)
+                    .bind(&s.account_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("UPDATE object_shards SET state = 'ORPHANED' WHERE id = ?")
+                .bind(s.shard_id)
+                .execute(&mut *tx)
+                .await?;
+
+            let dedup_key = format!("DELETE_REMOTE_SHARD:{}:{}", s.account_id, s.remote_path);
+            let payload = json!({
+                "shard_id": s.shard_id,
+                "object_id": obj.id,
+                "account_id": s.account_id,
+                "provider_id": s.provider_id,
+                "rclone_remote": s.rclone_remote,
+                "rclone_base_path": s.rclone_base_path,
+                "remote_path": s.remote_path,
+                "size_bytes": s.size_bytes,
+                "quota_reset_day": s.quota_reset_day,
+                "source": "object_delete"
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT OR IGNORE INTO background_jobs \
+                 (dedup_key, job_type, target_id, payload, status, priority, attempts, run_after, created_at) \
+                 VALUES (?, 'DELETE_REMOTE_SHARD', ?, ?, 'PENDING', 15, 0, ?, ?)",
             )
+            .bind(dedup_key)
+            .bind(s.shard_id.to_string())
+            .bind(payload)
+            .bind(dnow)
+            .bind(dnow)
+            .execute(&mut *tx)
             .await?;
         }
-        sqlx::query("DELETE FROM objects WHERE id = ?").bind(obj_id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(StatusCode::OK)
     }

@@ -75,3 +75,13 @@ pub trait StorageBackend: Send + Sync {
     async fn about(&self, account: &AccountRef) -> Result<Option<RemoteQuota>, StorageError>;
     async fn health_check(&self) -> Result<(), StorageError>;
 }
+
+/// Optional dynamic remote management trait (implemented by `RcloneClient` / mocks).
+/// Kept separate from `StorageBackend` to preserve the frozen v0 trait contract.
+#[async_trait]
+pub trait RemoteConfigManager: Send + Sync {
+    async fn config_dump(&self) -> Result<serde_json::Value, StorageError>;
+    async fn config_create(&self, name: &str, remote_type: &str, parameters: serde_json::Value) -> Result<(), StorageError>;
+    async fn config_update(&self, name: &str, parameters: serde_json::Value) -> Result<(), StorageError>;
+    async fn config_delete(&self, name: &str) -> Result<(), StorageError>;
+}

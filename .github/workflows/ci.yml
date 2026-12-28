@@ -61,7 +61,7 @@ jobs:
             restic-proxy:tester sh -c './scripts/test_v0.sh && SKIP_CARGO_CHECKS=1 ./scripts/test_v1.sh'
 
   docker-runtime:
-    name: Build, Smoke-Test & E2E v2/v3 (Docker Compose + rclone)
+    name: Build, Smoke-Test & E2E v2/v3/v4 (Docker Compose + rclone)
     needs: test-v1
     runs-on: ubuntu-latest
     steps:
@@ -93,3 +93,8 @@ jobs:
         env:
           RESTIC_PROXY_IMAGE: restic-proxy:ci
         run: ./restic-multicloud-proxy/scripts/test_v3.sh
+
+      - name: Run v4 Test Gate (Maintenance Workers, Admin API & CLI)
+        env:
+          RESTIC_PROXY_IMAGE: restic-proxy:ci
+        run: ./restic-multicloud-proxy/scripts/test_v4.sh

@@ -111,6 +111,34 @@ impl ShardWithAccountRow {
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AccountRow {
+    pub id: String,
+    pub provider_id: String,
+    pub tier: String,
+    pub rclone_remote: String,
+    pub rclone_base_path: String,
+    pub status: String,
+    pub quota_total_bytes: i64,
+    pub managed_used_bytes: i64,
+    pub remote_free_bytes: Option<i64>,
+    pub quota_reserved_bytes: i64,
+    pub quota_reset_day: i64,
+    pub consecutive_errors: i64,
+    pub last_keepalive_at: Option<i64>,
+}
+
+impl From<&AccountRow> for AccountRef {
+    fn from(v: &AccountRow) -> Self {
+        Self {
+            id: v.id.clone(),
+            provider_id: v.provider_id.clone(),
+            rclone_remote: v.rclone_remote.clone(),
+            rclone_base_path: v.rclone_base_path.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ListEntryRow {
     pub name: String,
     pub size: i64,
@@ -258,8 +286,47 @@ impl Database {
             "SELECT s.id AS shard_id, s.shard_index, s.shard_role, s.remote_path, s.sha256, s.size_bytes, s.state, \
              a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path, a.quota_reset_day \
              FROM object_shards s JOIN accounts a ON a.id = s.account_id \
-             WHERE s.object_id = ? AND s.state = 'PRESENT' ORDER BY s.shard_index ASC"
+             WHERE s.object_id = ? AND s.state IN ('PRESENT', 'MIGRATING') \
+             AND a.status NOT IN ('SUSPENDED', 'DEAD') \
+             ORDER BY s.shard_index ASC"
         ).bind(object_id).fetch_all(&self.read_pool).await
+    }
+
+    pub async fn list_all_accounts(&self) -> Result<Vec<AccountRow>, sqlx::Error> {
+        sqlx::query_as::<_, AccountRow>(
+            "SELECT a.id, a.provider_id, p.tier, a.rclone_remote, a.rclone_base_path, a.status, \
+             a.quota_total_bytes, a.managed_used_bytes, a.remote_free_bytes, a.quota_reserved_bytes, \
+             a.quota_reset_day, a.consecutive_errors, a.last_keepalive_at \
+             FROM accounts a JOIN providers p ON p.id = a.provider_id \
+             ORDER BY a.provider_id ASC, a.id ASC",
+        )
+        .fetch_all(&self.read_pool)
+        .await
+    }
+
+    pub async fn get_account(&self, account_id: &str) -> Result<Option<AccountRow>, sqlx::Error> {
+        sqlx::query_as::<_, AccountRow>(
+            "SELECT a.id, a.provider_id, p.tier, a.rclone_remote, a.rclone_base_path, a.status, \
+             a.quota_total_bytes, a.managed_used_bytes, a.remote_free_bytes, a.quota_reserved_bytes, \
+             a.quota_reset_day, a.consecutive_errors, a.last_keepalive_at \
+             FROM accounts a JOIN providers p ON p.id = a.provider_id \
+             WHERE a.id = ?",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.read_pool)
+        .await
+    }
+
+    pub async fn list_object_shards_all_states(&self, object_id: i64) -> Result<Vec<ShardWithAccountRow>, sqlx::Error> {
+        sqlx::query_as::<_, ShardWithAccountRow>(
+            "SELECT s.id AS shard_id, s.shard_index, s.shard_role, s.remote_path, s.sha256, s.size_bytes, s.state, \
+             a.id AS account_id, a.provider_id, a.rclone_remote, a.rclone_base_path, a.quota_reset_day \
+             FROM object_shards s JOIN accounts a ON a.id = s.account_id \
+             WHERE s.object_id = ? ORDER BY s.shard_index ASC, s.id ASC",
+        )
+        .bind(object_id)
+        .fetch_all(&self.read_pool)
+        .await
     }
 }
 

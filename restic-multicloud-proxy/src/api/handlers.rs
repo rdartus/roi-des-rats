@@ -35,6 +35,7 @@ pub struct AppState {
     pub ready: Arc<AtomicBool>,
     pub auth: Arc<AuthState>,
     pub cache: Arc<DiskLruCache>,
+    pub codec: RsCodec,
     pub writer: Arc<ObjectWriter>,
     pub reader: Arc<ObjectReader>,
 }
@@ -71,13 +72,13 @@ impl AppState {
         let reader = Arc::new(ObjectReader::new(
             db.clone(),
             Arc::clone(&storage),
-            codec,
+            codec.clone(),
             Arc::clone(&cache),
             config.cache.staging_dir.clone(),
             config.server.range_direct_threshold_kib.saturating_mul(1024),
             quota_policy,
         ));
-        Ok(Self { db, storage, config, ready, auth, cache, writer, reader })
+        Ok(Self { db, storage, config, ready, auth, cache, codec, writer, reader })
     }
 }
 

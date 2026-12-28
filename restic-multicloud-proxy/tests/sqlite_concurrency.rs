@@ -30,6 +30,7 @@ fn test_config(tmp: &TempDir) -> AppConfig {
         },
         cache: CacheConfig { lru_dir: tmp.path().join("lru"), lru_max_size_gib: 1.0, staging_dir: tmp.path().join("staging") },
         quotas: QuotasConfig::default(),
+        maintenance: Default::default(),
         repositories,
         providers: vec![ProviderConfig { id: "mock-a".to_owned(), tier: "A".to_owned(), max_concurrency: 4, rate_limit_rps: 50.0, tier_a_meta_reserve: 0.15 }],
         accounts: vec![AccountConfig {

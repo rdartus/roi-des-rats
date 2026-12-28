@@ -359,6 +359,7 @@ fn v2_config(tmp: &TempDir) -> AppConfig {
             staging_dir: tmp.path().join("staging"),
         },
         quotas: QuotasConfig::default(),
+        maintenance: Default::default(),
         repositories,
         providers,
         accounts,
