@@ -177,6 +177,7 @@ fn base_config(tmp: &TempDir, providers: Vec<ProviderConfig>, accounts: Vec<Acco
             scrub_gc_dry_run,
             ..MaintenanceConfig::default()
         },
+        recovery: Default::default(),
         repositories,
         providers,
         accounts,
@@ -258,6 +259,8 @@ async fn setup_stack(
         config_path,
         htpasswd_file,
         rclone_conf_path: None,
+        key_ring: None,
+        tombstones: None,
         metrics,
     };
     (app_state, ctx)

@@ -19,6 +19,12 @@ hard_limit_ratio = 0.95
 background_job_budget_cap = 0.80
 heal_p2_budget_cap = 0.85
 
+[recovery]
+state_providers = ["mock-tier-a-1", "mock-tier-a-2"]
+sync_restic_client_cache = false
+restic_cache_max_mib = 512
+max_parallel_restores = 1
+
 [repositories.critical]
 policy_mode = "HYBRID_RS"
 append_only = true

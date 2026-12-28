@@ -98,3 +98,8 @@ jobs:
         env:
           RESTIC_PROXY_IMAGE: restic-proxy:ci
         run: ./restic-multicloud-proxy/scripts/test_v4.sh
+
+      - name: Run v5 Test Gate (BACKUP_DB, Tombstones, DR A/B/C & Restore)
+        env:
+          RESTIC_PROXY_IMAGE: restic-proxy:ci
+        run: ./restic-multicloud-proxy/scripts/test_v5.sh

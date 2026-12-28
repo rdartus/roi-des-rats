@@ -491,6 +491,7 @@ pub async fn run_deep_scrub(
                     enqueue_delete_shard_in_tx(&mut tx, &payload, now, now).await?;
                     let _ = recompute_object_state_in_tx(&mut tx, sh.object_id, now, true).await?;
                     tx.commit().await?;
+                    ctx.metrics.mark_db_dirty();
                     report.corrupt_shards += 1;
                 } else {
                     let mut tx = ctx.db.begin_write().await?;

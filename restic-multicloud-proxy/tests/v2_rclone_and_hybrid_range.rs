@@ -360,6 +360,7 @@ fn v2_config(tmp: &TempDir) -> AppConfig {
         },
         quotas: QuotasConfig::default(),
         maintenance: Default::default(),
+        recovery: Default::default(),
         repositories,
         providers,
         accounts,

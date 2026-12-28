@@ -123,6 +123,7 @@ fn v3_config(tmp: &TempDir, num_tier_b: usize, tier_a_quota: i64, emergency_rest
         },
         quotas: QuotasConfig::default(),
         maintenance: Default::default(),
+        recovery: Default::default(),
         repositories,
         providers,
         accounts,

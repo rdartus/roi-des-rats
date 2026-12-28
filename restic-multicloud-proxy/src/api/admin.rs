@@ -17,6 +17,9 @@ use crate::maintenance::{
     MaintenanceContext, MaintenanceError, mark_account_dead, mark_provider_dead,
     reload_config_and_hot_add, start_account_drain,
 };
+use crate::recovery::backup::run_db_backup;
+use crate::recovery::inventory::push_inventory_encrypted;
+use crate::recovery::resolve_state_provider_accounts;
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -75,6 +78,8 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/admin/scrub/light", post(admin_scrub_light))
         .route("/admin/scrub/deep", post(admin_scrub_deep))
         .route("/admin/keepalive", post(admin_keepalive))
+        .route("/admin/backup-db", post(admin_backup_db))
+        .route("/admin/inventory/push", post(admin_inventory_push))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth_middleware))
         .with_state(state)
 }
@@ -94,6 +99,8 @@ struct StatusResponse {
     scrub_gc_dry_run: bool,
     heal_throttled_by_quota: u64,
     rs_decode_count: u64,
+    db_dirty: bool,
+    db_backup_last_success_ts: i64,
     accounts_by_status: BTreeMap<String, i64>,
     objects_by_state: BTreeMap<String, i64>,
     jobs_by_type_status: BTreeMap<String, i64>,
@@ -121,6 +128,8 @@ async fn admin_status(State(st): State<AdminState>) -> Response {
         scrub_gc_dry_run: st.ctx.metrics.scrub_gc_dry_run.load(Ordering::Acquire),
         heal_throttled_by_quota: st.ctx.metrics.heal_throttled_by_quota.load(Ordering::Acquire),
         rs_decode_count: st.ctx.metrics.rs_decode_count.load(Ordering::Acquire),
+        db_dirty: st.ctx.metrics.db_dirty.load(Ordering::Acquire),
+        db_backup_last_success_ts: st.ctx.metrics.db_backup_last_success_ts.load(Ordering::Acquire),
         accounts_by_status: acct_rows.into_iter().collect(),
         objects_by_state: obj_rows.into_iter().collect(),
         jobs_by_type_status: job_rows
@@ -146,21 +155,30 @@ async fn admin_reload(State(st): State<AdminState>, Query(q): Query<ReloadQuery>
 
 async fn admin_drain_account(State(st): State<AdminState>, Path(id): Path<String>) -> Response {
     match start_account_drain(&st.ctx.db, &id).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(report) => {
+            st.ctx.metrics.mark_db_dirty();
+            (StatusCode::OK, Json(report)).into_response()
+        }
         Err(e) => err_response(e),
     }
 }
 
 async fn admin_mark_account_dead(State(st): State<AdminState>, Path(id): Path<String>) -> Response {
     match mark_account_dead(&st.ctx.db, &id).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(report) => {
+            st.ctx.metrics.mark_db_dirty();
+            (StatusCode::OK, Json(report)).into_response()
+        }
         Err(e) => err_response(e),
     }
 }
 
 async fn admin_mark_provider_dead(State(st): State<AdminState>, Path(id): Path<String>) -> Response {
     match mark_provider_dead(&st.ctx.db, &id).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(report) => {
+            st.ctx.metrics.mark_db_dirty();
+            (StatusCode::OK, Json(report)).into_response()
+        }
         Err(e) => err_response(e),
     }
 }
@@ -199,5 +217,88 @@ async fn admin_keepalive(State(st): State<AdminState>, Query(q): Query<KeepAlive
     match run_keepalive(&st.ctx, q.force).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(e) => err_response(e),
+    }
+}
+
+async fn admin_backup_db(State(st): State<AdminState>) -> Response {
+    let Some(ref key_ring) = st.ctx.key_ring else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "DB_BACKUP_KEYS not configured" })),
+        )
+            .into_response();
+    };
+    let cfg = st.ctx.current_config();
+    match run_db_backup(
+        &st.ctx.db,
+        Arc::clone(&st.ctx.storage),
+        &cfg,
+        key_ring,
+        &cfg.cache.staging_dir,
+        None,
+        None,
+        "admin",
+    )
+    .await
+    {
+        Ok(report) => {
+            st.ctx.metrics.record_db_backup_success(report.t0);
+            (StatusCode::OK, Json(report)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_inventory_push(State(st): State<AdminState>, body: String) -> Response {
+    let Some(ref key_ring) = st.ctx.key_ring else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "DB_BACKUP_KEYS not configured" })),
+        )
+            .into_response();
+    };
+    // Accept either raw TOML or JSON `{"targets_path": "..."}`.
+    let raw_toml = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+        && let Some(path) = v.get("targets_path").and_then(|p| p.as_str())
+    {
+        match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("read targets_path '{path}': {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        body
+    };
+
+    let cfg = st.ctx.current_config();
+    let state_accounts = resolve_state_provider_accounts(&cfg, Some(&st.ctx.db)).await;
+    match push_inventory_encrypted(
+        &raw_toml,
+        Arc::clone(&st.ctx.storage),
+        &state_accounts,
+        key_ring,
+        &cfg.cache.staging_dir,
+    )
+    .await
+    {
+        Ok(uploaded_providers) => (
+            StatusCode::OK,
+            Json(json!({ "uploaded_providers": uploaded_providers })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }

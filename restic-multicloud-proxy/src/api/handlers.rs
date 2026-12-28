@@ -21,6 +21,7 @@ use crate::engine::quotas::QuotaPolicy;
 use crate::engine::reader::ObjectReader;
 use crate::engine::writer::ObjectWriter;
 use crate::error::{ProxyError, ProxyResult};
+use crate::recovery::tombstones::TombstoneManager;
 use crate::storage::{ByteRange, StorageBackend};
 
 const V1_MIME: &str = "application/vnd.x.restic.rest.v1";
@@ -57,18 +58,41 @@ impl AppState {
         ready: Arc<AtomicBool>,
         auth: Arc<AuthState>,
     ) -> anyhow::Result<Self> {
+        Self::with_auth_and_recovery(
+            db,
+            storage,
+            config,
+            ready,
+            auth,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    pub fn with_auth_and_recovery(
+        db: Database,
+        storage: Arc<dyn StorageBackend>,
+        config: Arc<AppConfig>,
+        ready: Arc<AtomicBool>,
+        auth: Arc<AuthState>,
+        db_dirty: Arc<AtomicBool>,
+        tombstones: Option<Arc<TombstoneManager>>,
+    ) -> anyhow::Result<Self> {
         let lru_max_bytes = (config.cache.lru_max_size_gib.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
         let cache = Arc::new(DiskLruCache::open(config.cache.lru_dir.clone(), lru_max_bytes)?);
         let codec = RsCodec::new(config.server.max_concurrent_rs_ops);
         let quota_policy = QuotaPolicy::from_config(&config);
-        let writer = Arc::new(ObjectWriter::new(
-            db.clone(),
-            Arc::clone(&storage),
-            codec.clone(),
-            config.cache.staging_dir.clone(),
-            config.server.max_upload_bytes(),
-            quota_policy,
-        ));
+        let writer = Arc::new(
+            ObjectWriter::new(
+                db.clone(),
+                Arc::clone(&storage),
+                codec.clone(),
+                config.cache.staging_dir.clone(),
+                config.server.max_upload_bytes(),
+                quota_policy,
+            )
+            .with_recovery(db_dirty, tombstones),
+        );
         let reader = Arc::new(ObjectReader::new(
             db.clone(),
             Arc::clone(&storage),

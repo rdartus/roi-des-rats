@@ -115,6 +115,7 @@ fn v1_config(tmp: &TempDir, num_tier_b: usize, tier_a_quota: i64, tier_a_reserve
         },
         quotas: QuotasConfig::default(),
         maintenance: Default::default(),
+        recovery: Default::default(),
         repositories,
         providers,
         accounts,

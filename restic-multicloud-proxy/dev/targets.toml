@@ -1,0 +1,41 @@
+[[targets]]
+id = "app-data"
+repo = "critical"
+priority = 1
+tags = ["target:app-data", "env:k8s"]
+backup_mode = "direct"
+
+[targets.k8s]
+namespace = "apps"
+pvc_name = "app-data"
+storage_class = "longhorn"
+access_mode = "ReadWriteOnce"
+size = "10Gi"
+workload_kind = "Deployment"
+workload_name = "app"
+mount_uid = 1000
+mount_gid = 1000
+
+[targets.standalone]
+default_path = "/mnt/restore/app-data"
+
+[[targets]]
+id = "nextcloud-data"
+repo = "critical"
+priority = 2
+tags = ["target:nextcloud-data", "env:k8s"]
+backup_mode = "csi-snapshot"
+
+[targets.k8s]
+namespace = "cloud"
+pvc_name = "nextcloud-data"
+storage_class = "longhorn"
+access_mode = "ReadWriteOnce"
+size = "200Gi"
+workload_kind = "Deployment"
+workload_name = "nextcloud"
+mount_uid = 33
+mount_gid = 33
+
+[targets.standalone]
+default_path = "/mnt/restore/nextcloud-data"

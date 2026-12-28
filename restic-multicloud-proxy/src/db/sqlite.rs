@@ -146,6 +146,12 @@ pub struct ListEntryRow {
 
 impl Database {
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
+        let db = Self::open_without_migrations(path).await?;
+        db.run_migrations().await?;
+        Ok(db)
+    }
+
+    pub async fn open_without_migrations(path: &Path) -> anyhow::Result<Self> {
         if let Some(p) = path.parent() && !p.as_os_str().is_empty() {
             std::fs::create_dir_all(p).with_context(|| format!("create {}", p.display()))?;
         }
@@ -157,7 +163,6 @@ impl Database {
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
         let write_pool = SqlitePoolOptions::new().max_connections(1).connect_with(write_opts).await?;
-        sqlx::migrate!("./migrations").run(&write_pool).await.context("apply SQLite migrations")?;
 
         let read_opts = SqliteConnectOptions::new()
             .filename(path)
@@ -166,6 +171,43 @@ impl Database {
             .busy_timeout(Duration::from_secs(5));
         let read_pool = SqlitePoolOptions::new().max_connections(8).connect_with(read_opts).await?;
         Ok(Self { read_pool, write_pool })
+    }
+
+    pub async fn has_pending_migrations(&self) -> anyhow::Result<bool> {
+        let migrator = sqlx::migrate!("./migrations");
+        let has_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_one(&self.write_pool)
+        .await
+        .context("check _sqlx_migrations table")?;
+        if has_table == 0 {
+            return Ok(migrator.iter().next().is_some());
+        }
+        let applied: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM _sqlx_migrations WHERE success = 1",
+        )
+        .fetch_all(&self.write_pool)
+        .await
+        .context("read applied migrations")?;
+        let applied_set: std::collections::HashSet<i64> = applied.into_iter().collect();
+        Ok(migrator.iter().any(|m| !applied_set.contains(&m.version)))
+    }
+
+    pub async fn run_migrations(&self) -> anyhow::Result<()> {
+        sqlx::migrate!("./migrations")
+            .run(&self.write_pool)
+            .await
+            .context("apply SQLite migrations")?;
+        Ok(())
+    }
+
+    pub async fn vacuum_into(&self, dest_path: &Path) -> Result<(), sqlx::Error> {
+        sqlx::query("VACUUM INTO ?")
+            .bind(dest_path.to_string_lossy().as_ref())
+            .execute(&self.write_pool)
+            .await?;
+        Ok(())
     }
 
     pub fn read_pool(&self) -> &SqlitePool { &self.read_pool }

@@ -75,6 +75,7 @@ pub async fn drain_account(
         let mut tx = ctx.db.begin_write().await?;
         sqlx::query("DELETE FROM background_jobs WHERE id = ?").bind(job_id).execute(&mut *tx).await?;
         tx.commit().await?;
+        ctx.metrics.mark_db_dirty();
         maybe_delete_retired_remote(ctx, account_id).await;
         return Ok(DrainOutcome::Retired { migrated_shards: 0, intra_provider_migrations: 0 });
     }
@@ -407,6 +408,7 @@ pub async fn drain_account(
         };
         enqueue_delete_shard_in_tx(&mut tx, &cleanup_payload, p2_now, p2_now).await?;
         tx.commit().await?;
+        ctx.metrics.mark_db_dirty();
 
         let _ = p1_now;
         migrated += 1;
@@ -431,6 +433,7 @@ pub async fn drain_account(
             .await?;
         sqlx::query("DELETE FROM background_jobs WHERE id = ?").bind(job_id).execute(&mut *tx).await?;
         tx.commit().await?;
+        ctx.metrics.mark_db_dirty();
         maybe_delete_retired_remote(ctx, account_id).await;
         return Ok(DrainOutcome::Retired {
             migrated_shards: migrated,

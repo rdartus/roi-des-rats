@@ -12,6 +12,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub maintenance: MaintenanceConfig,
     #[serde(default)]
+    pub recovery: RecoveryConfig,
+    #[serde(default)]
     pub repositories: BTreeMap<String, RepositoryConfig>,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
@@ -48,6 +50,25 @@ impl Default for MaintenanceConfig {
             drain_intra_provider_jitter_max_secs: d_drain_jitter_max(),
             suspend_error_threshold: d_suspend_threshold(),
             scrub_gc_dry_run: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecoveryConfig {
+    #[serde(default)] pub state_providers: Vec<String>,
+    #[serde(default)] pub sync_restic_client_cache: bool,
+    #[serde(default = "d_restic_cache_max_mib")] pub restic_cache_max_mib: u64,
+    #[serde(default = "d_max_parallel_restores")] pub max_parallel_restores: usize,
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            state_providers: Vec::new(),
+            sync_restic_client_cache: false,
+            restic_cache_max_mib: d_restic_cache_max_mib(),
+            max_parallel_restores: d_max_parallel_restores(),
         }
     }
 }
@@ -200,9 +221,21 @@ impl AppConfig {
             if r.primary_rs.k < 1 || r.primary_rs.m < 0 { bail!("repo '{id}': invalid primary_rs"); }
         }
         let mut pids = HashSet::new();
+        let mut provider_tiers = BTreeMap::new();
         for p in &self.providers {
             if !matches!(p.tier.as_str(), "A" | "B") { bail!("provider '{}': invalid tier", p.id); }
             if !pids.insert(p.id.as_str()) { bail!("duplicate provider '{}'", p.id); }
+            provider_tiers.insert(p.id.as_str(), p.tier.as_str());
+        }
+        if self.recovery.max_parallel_restores < 1 {
+            bail!("invalid recovery.max_parallel_restores: require >= 1");
+        }
+        for sp in &self.recovery.state_providers {
+            match provider_tiers.get(sp.as_str()) {
+                Some(&"A") => {}
+                Some(&tier) => bail!("recovery.state_providers '{sp}' must be Tier A (found tier '{tier}')"),
+                None => bail!("recovery.state_providers references unknown provider '{sp}'"),
+            }
         }
         let (mut aids, mut remotes) = (HashSet::new(), HashSet::new());
         for a in &self.accounts {
@@ -212,6 +245,16 @@ impl AppConfig {
             if !remotes.insert(a.rclone_remote.as_str()) { bail!("duplicate remote '{}'", a.rclone_remote); }
         }
         Ok(())
+    }
+    pub fn effective_state_providers(&self) -> Vec<String> {
+        if !self.recovery.state_providers.is_empty() {
+            return self.recovery.state_providers.clone();
+        }
+        self.providers
+            .iter()
+            .filter(|p| p.tier == "A")
+            .map(|p| p.id.clone())
+            .collect()
     }
 }
 
@@ -240,3 +283,5 @@ fn d_scheduler_poll_ms() -> u64 { 1000 }
 fn d_drain_jitter_min() -> u64 { 30 }
 fn d_drain_jitter_max() -> u64 { 120 }
 fn d_suspend_threshold() -> i64 { 5 }
+fn d_restic_cache_max_mib() -> u64 { 512 }
+fn d_max_parallel_restores() -> usize { 1 }

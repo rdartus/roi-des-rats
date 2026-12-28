@@ -11,6 +11,8 @@ use crate::maintenance::healer::{HealOutcome, heal_object, sync_tier_a_mirror};
 use crate::maintenance::keepalive::run_keepalive;
 use crate::maintenance::scrubber::run_light_scrub;
 use crate::maintenance::{DeleteRemoteShardPayload, MaintenanceContext, maybe_delete_retired_remote};
+use crate::recovery::backup::run_db_backup;
+use crate::recovery::tombstones::{FlushTombstonePayload, flush_single_tombstone_job};
 use crate::storage::StorageError;
 
 const LEASE_SECS: i64 = 300;
@@ -44,10 +46,12 @@ impl JobScheduler {
         let poll_ms = self.ctx.current_config().maintenance.scheduler_poll_interval_ms.max(50);
         let poll_dur = Duration::from_millis(poll_ms);
         let scrub_dur = Duration::from_secs(self.ctx.current_config().maintenance.scrub_interval_hours.max(1) * 3600);
+        let backup_dur = Duration::from_secs(self.ctx.current_config().maintenance.db_backup_interval_hours.max(1) * 3600);
         let keepalive_dur = Duration::from_secs(3600);
         let about_dur = Duration::from_secs(3600);
 
         let mut last_scrub = Instant::now();
+        let mut last_backup = Instant::now();
         let mut last_keepalive = Instant::now();
         let mut last_about = Instant::now();
 
@@ -57,6 +61,29 @@ impl JobScheduler {
             if last_scrub.elapsed() >= scrub_dur {
                 let _ = run_light_scrub(&self.ctx).await;
                 last_scrub = Instant::now();
+            }
+            if last_backup.elapsed() >= backup_dur {
+                let is_dirty = self.ctx.metrics.db_dirty.load(Ordering::Acquire);
+                let never_backed_up = self.ctx.metrics.db_backup_last_success_ts.load(Ordering::Acquire) == 0;
+                if (is_dirty || never_backed_up) && let Some(ref kr) = self.ctx.key_ring {
+                    let cfg = self.ctx.current_config();
+                    match run_db_backup(
+                        &self.ctx.db,
+                        Arc::clone(&self.ctx.storage),
+                        &cfg,
+                        kr,
+                        &cfg.cache.staging_dir,
+                        None,
+                        None,
+                        "scheduled",
+                    )
+                    .await
+                    {
+                        Ok(rep) => self.ctx.metrics.record_db_backup_success(rep.t0),
+                        Err(e) => tracing::warn!(error = %e, "scheduled BACKUP_DB failed"),
+                    }
+                }
+                last_backup = Instant::now();
             }
             if last_keepalive.elapsed() >= keepalive_dur {
                 let _ = run_keepalive(&self.ctx, false).await;
@@ -111,7 +138,7 @@ impl JobScheduler {
             "SELECT id, job_type, target_id, payload, priority, attempts \
              FROM background_jobs \
              WHERE status = 'PENDING' AND run_after <= ? \
-             AND job_type IN ('HEAL_OBJECT', 'DELETE_REMOTE_SHARD', 'DRAIN_ACCOUNT', 'SYNC_TIER_A_MIRROR') \
+             AND job_type IN ('HEAL_OBJECT', 'DELETE_REMOTE_SHARD', 'DRAIN_ACCOUNT', 'SYNC_TIER_A_MIRROR', 'BACKUP_DB', 'FLUSH_TOMBSTONES') \
              ORDER BY priority ASC, id ASC LIMIT 1",
         )
         .bind(now)
@@ -164,6 +191,7 @@ impl JobScheduler {
             }
             "SYNC_TIER_A_MIRROR" => match sync_tier_a_mirror(&self.ctx, &job.target_id).await {
                 Ok(_) => {
+                    self.ctx.metrics.mark_db_dirty();
                     if let Ok(mut tx) = self.ctx.db.begin_write().await {
                         let _ = sqlx::query("DELETE FROM background_jobs WHERE id = ?")
                             .bind(job.id)
@@ -176,8 +204,72 @@ impl JobScheduler {
                     self.retry_with_backoff(job.id, job.attempts, &e.to_string()).await;
                 }
             },
+            "BACKUP_DB" => {
+                let Some(ref kr) = self.ctx.key_ring else {
+                    self.fail_permanently(job.id, "DB_BACKUP_KEYS not configured").await;
+                    return;
+                };
+                let cfg = self.ctx.current_config();
+                match run_db_backup(
+                    &self.ctx.db,
+                    Arc::clone(&self.ctx.storage),
+                    &cfg,
+                    kr,
+                    &cfg.cache.staging_dir,
+                    None,
+                    None,
+                    "job",
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        self.ctx.metrics.record_db_backup_success(rep.t0);
+                        if let Ok(mut tx) = self.ctx.db.begin_write().await {
+                            let _ = sqlx::query("DELETE FROM background_jobs WHERE id = ?")
+                                .bind(job.id)
+                                .execute(&mut *tx)
+                                .await;
+                            let _ = tx.commit().await;
+                        }
+                    }
+                    Err(e) => {
+                        self.retry_with_backoff(job.id, job.attempts, &e.to_string()).await;
+                    }
+                }
+            }
+            "FLUSH_TOMBSTONES" => {
+                let Some(payload_str) = job.payload.as_deref() else {
+                    self.fail_permanently(job.id, "missing FLUSH_TOMBSTONES payload").await;
+                    return;
+                };
+                let payload: FlushTombstonePayload = match serde_json::from_str(payload_str) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.fail_permanently(job.id, &format!("invalid FLUSH_TOMBSTONES payload: {e}")).await;
+                        return;
+                    }
+                };
+                let cfg = self.ctx.current_config();
+                match flush_single_tombstone_job(self.ctx.storage.as_ref(), &cfg.cache.staging_dir, &payload).await {
+                    Ok(()) => {
+                        if let Ok(mut tx) = self.ctx.db.begin_write().await {
+                            let _ = sqlx::query("DELETE FROM background_jobs WHERE id = ?")
+                                .bind(job.id)
+                                .execute(&mut *tx)
+                                .await;
+                            let _ = tx.commit().await;
+                        }
+                    }
+                    Err(StorageError::SidecarUnavailable(m)) => {
+                        self.release_no_attempt(job.id, unix_now() + 10, &format!("sidecar unavailable: {m}")).await;
+                    }
+                    Err(e) => {
+                        self.retry_with_backoff(job.id, job.attempts, &e.to_string()).await;
+                    }
+                }
+            }
             _ => {
-                self.release_no_attempt(job.id, unix_now() + 60, "unsupported job_type in v4").await;
+                self.release_no_attempt(job.id, unix_now() + 60, "unsupported job_type").await;
             }
         }
     }
@@ -290,6 +382,7 @@ impl JobScheduler {
                 }
             }
             let _ = tx.commit().await;
+            self.ctx.metrics.mark_db_dirty();
         }
 
         // Only delete the retired remote from rclone-rcd once all its GC jobs are finished.

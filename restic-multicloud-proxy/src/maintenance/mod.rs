@@ -6,7 +6,7 @@ pub mod scrubber;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ use crate::db::sqlite::{Database, unix_now};
 use crate::engine::cache::DiskLruCache;
 use crate::engine::codec::RsCodec;
 use crate::engine::reader::ObjectReader;
+use crate::recovery::crypto::BackupKeyRing;
+use crate::recovery::tombstones::TombstoneManager;
 use crate::storage::limiter::StorageLimiter;
 use crate::storage::{AccountRef, RemoteConfigManager, StorageBackend};
 
@@ -43,17 +45,34 @@ pub struct MaintenanceMetrics {
     pub deep_scrub_bytes_month: AtomicU64,
     pub deep_scrub_month_key: Mutex<String>,
     pub rs_decode_count: AtomicU64,
+    pub db_dirty: Arc<AtomicBool>,
+    pub db_backup_last_success_ts: AtomicI64,
 }
 
 impl MaintenanceMetrics {
     pub fn new(scrub_gc_dry_run: bool) -> Self {
+        Self::with_dirty(scrub_gc_dry_run, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_dirty(scrub_gc_dry_run: bool, db_dirty: Arc<AtomicBool>) -> Self {
         Self {
             scrub_gc_dry_run: AtomicBool::new(scrub_gc_dry_run),
             heal_throttled_by_quota: AtomicU64::new(0),
             deep_scrub_bytes_month: AtomicU64::new(0),
             deep_scrub_month_key: Mutex::new(String::new()),
             rs_decode_count: AtomicU64::new(0),
+            db_dirty,
+            db_backup_last_success_ts: AtomicI64::new(0),
         }
+    }
+
+    pub fn mark_db_dirty(&self) {
+        self.db_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn record_db_backup_success(&self, t0: i64) {
+        self.db_dirty.store(false, Ordering::Release);
+        self.db_backup_last_success_ts.store(t0, Ordering::Release);
     }
 
     pub fn add_deep_scrub_bytes(&self, month_key: &str, bytes: u64) {
@@ -90,6 +109,8 @@ pub struct MaintenanceContext {
     pub config_path: Option<PathBuf>,
     pub htpasswd_file: Option<PathBuf>,
     pub rclone_conf_path: Option<PathBuf>,
+    pub key_ring: Option<Arc<BackupKeyRing>>,
+    pub tombstones: Option<Arc<TombstoneManager>>,
     pub metrics: Arc<MaintenanceMetrics>,
 }
 

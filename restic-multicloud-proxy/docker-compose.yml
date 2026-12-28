@@ -40,6 +40,7 @@ services:
       ADMIN_TOKEN: dev-admin-token
       RCLONE_CONF_PATH: /run/rclone/rclone.conf
       DB_PATH: /var/lib/proxy/db/catalog.db
+      DB_BACKUP_KEYS: "1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     volumes:
       - ./dev/config.docker.toml:/etc/proxy/config/config.toml:ro
       - ./dev/rclone:/run/rclone:rw

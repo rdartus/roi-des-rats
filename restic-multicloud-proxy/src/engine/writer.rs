@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -20,6 +21,7 @@ use crate::engine::placement::{
 };
 use crate::engine::quotas::{QuotaPolicy, UsageDelta, record_usage_in_tx};
 use crate::error::{ProxyError, ProxyResult};
+use crate::recovery::tombstones::TombstoneManager;
 use crate::storage::{AccountRef, StorageBackend, StorageError};
 
 const MAX_FAILOVER_ROUNDS: usize = 2;
@@ -123,6 +125,8 @@ pub struct ObjectWriter {
     max_upload_bytes: u64,
     quota_policy: QuotaPolicy,
     in_flight_writes: Arc<DashMap<String, ()>>,
+    db_dirty: Arc<AtomicBool>,
+    tombstones: Option<Arc<TombstoneManager>>,
 }
 
 impl ObjectWriter {
@@ -142,7 +146,19 @@ impl ObjectWriter {
             max_upload_bytes,
             quota_policy,
             in_flight_writes: Arc::new(DashMap::new()),
+            db_dirty: Arc::new(AtomicBool::new(false)),
+            tombstones: None,
         }
+    }
+
+    pub fn with_recovery(
+        mut self,
+        db_dirty: Arc<AtomicBool>,
+        tombstones: Option<Arc<TombstoneManager>>,
+    ) -> Self {
+        self.db_dirty = db_dirty;
+        self.tombstones = tombstones;
+        self
     }
 
     pub async fn put_object(
@@ -625,6 +641,7 @@ impl ObjectWriter {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.db_dirty.store(true, Ordering::Release);
 
         Ok(StatusCode::OK)
     }
@@ -681,6 +698,10 @@ impl ObjectWriter {
         if shards.is_empty() {
             sqlx::query("DELETE FROM objects WHERE id = ?").bind(obj.id).execute(&mut *tx).await?;
             tx.commit().await?;
+            self.db_dirty.store(true, Ordering::Release);
+            if let Some(ref tm) = self.tombstones {
+                tm.record_delete_sync(repo, ft, name).await?;
+            }
             return Ok(StatusCode::OK);
         }
 
@@ -738,6 +759,11 @@ impl ObjectWriter {
             .await?;
         }
         tx.commit().await?;
+        self.db_dirty.store(true, Ordering::Release);
+        // Flush deletion tombstone synchronously to Tier A state_providers BEFORE 200 OK.
+        if let Some(ref tm) = self.tombstones {
+            tm.record_delete_sync(repo, ft, name).await?;
+        }
         Ok(StatusCode::OK)
     }
 

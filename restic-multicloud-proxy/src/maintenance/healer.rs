@@ -644,6 +644,7 @@ async fn heal_rs_object(
         HealOutcome::WaitingCapacity
     };
     tx.commit().await?;
+    ctx.metrics.mark_db_dirty();
 
     let _ = max_quota_ratio;
     Ok(outcome)
@@ -854,6 +855,7 @@ async fn heal_mirror_object(
     let _ = recompute_object_state_in_tx(&mut tx, obj.id, cnow, true).await?;
     sqlx::query("DELETE FROM background_jobs WHERE id = ?").bind(job_id).execute(&mut *tx).await?;
     tx.commit().await?;
+    ctx.metrics.mark_db_dirty();
     Ok(HealOutcome::Completed)
 }
 
