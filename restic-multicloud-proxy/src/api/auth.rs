@@ -1,4 +1,5 @@
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -106,7 +107,7 @@ pub fn parse_htpasswd(content: &str) -> anyhow::Result<Vec<CredentialEntry>> {
 }
 
 pub struct AuthState {
-    enabled: bool,
+    enabled: AtomicBool,
     boot_key: [u8; 32],
     entries: RwLock<Vec<CredentialEntry>>,
     cache: Cache<[u8; 32], AuthRole>,
@@ -117,7 +118,7 @@ impl AuthState {
         let mut boot_key = [0u8; 32];
         OsRng.fill_bytes(&mut boot_key);
         Self {
-            enabled: false,
+            enabled: AtomicBool::new(false),
             boot_key,
             entries: RwLock::new(Vec::new()),
             cache: Cache::builder()
@@ -132,7 +133,7 @@ impl AuthState {
         let mut boot_key = [0u8; 32];
         OsRng.fill_bytes(&mut boot_key);
         Ok(Self {
-            enabled: true,
+            enabled: AtomicBool::new(true),
             boot_key,
             entries: RwLock::new(entries),
             cache: Cache::builder()
@@ -143,7 +144,7 @@ impl AuthState {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.enabled.load(Ordering::Acquire)
     }
 
     pub fn invalidate_cache(&self) {
@@ -151,9 +152,13 @@ impl AuthState {
     }
 
     pub fn reload(&self, entries: Vec<CredentialEntry>) {
+        let has_entries = !entries.is_empty();
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         *guard = entries;
         drop(guard);
+        if has_entries {
+            self.enabled.store(true, Ordering::Release);
+        }
         self.cache.invalidate_all();
     }
 

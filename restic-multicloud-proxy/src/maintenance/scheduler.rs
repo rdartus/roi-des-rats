@@ -65,13 +65,13 @@ impl JobScheduler {
             if last_backup.elapsed() >= backup_dur {
                 let is_dirty = self.ctx.metrics.db_dirty.load(Ordering::Acquire);
                 let never_backed_up = self.ctx.metrics.db_backup_last_success_ts.load(Ordering::Acquire) == 0;
-                if (is_dirty || never_backed_up) && let Some(ref kr) = self.ctx.key_ring {
+                if (is_dirty || never_backed_up) && let Some(kr) = self.ctx.current_key_ring() {
                     let cfg = self.ctx.current_config();
                     match run_db_backup(
                         &self.ctx.db,
                         Arc::clone(&self.ctx.storage),
                         &cfg,
-                        kr,
+                        &kr,
                         &cfg.cache.staging_dir,
                         None,
                         None,
@@ -205,7 +205,7 @@ impl JobScheduler {
                 }
             },
             "BACKUP_DB" => {
-                let Some(ref kr) = self.ctx.key_ring else {
+                let Some(kr) = self.ctx.current_key_ring() else {
                     self.fail_permanently(job.id, "DB_BACKUP_KEYS not configured").await;
                     return;
                 };
@@ -214,7 +214,7 @@ impl JobScheduler {
                     &self.ctx.db,
                     Arc::clone(&self.ctx.storage),
                     &cfg,
-                    kr,
+                    &kr,
                     &cfg.cache.staging_dir,
                     None,
                     None,

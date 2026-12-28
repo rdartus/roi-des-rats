@@ -61,7 +61,7 @@ jobs:
             restic-proxy:tester sh -c './scripts/test_v0.sh && SKIP_CARGO_CHECKS=1 ./scripts/test_v1.sh'
 
   docker-runtime:
-    name: Build, Smoke-Test & E2E v2/v3/v4 (Docker Compose + rclone)
+    name: Build, Smoke-Test & E2E v2-v6 (Docker Compose + rclone + Vault)
     needs: test-v1
     runs-on: ubuntu-latest
     steps:
@@ -103,3 +103,8 @@ jobs:
         env:
           RESTIC_PROXY_IMAGE: restic-proxy:ci
         run: ./restic-multicloud-proxy/scripts/test_v5.sh
+
+      - name: Run v6 Test Gate (Vault OAuth2 CAS, TLS Hot-Reload & Prometheus)
+        env:
+          RESTIC_PROXY_IMAGE: restic-proxy:ci
+        run: ./restic-multicloud-proxy/scripts/test_v6.sh

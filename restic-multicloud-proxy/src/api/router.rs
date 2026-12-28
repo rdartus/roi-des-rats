@@ -2,6 +2,7 @@ use axum::{Router, extract::DefaultBodyLimit, middleware, routing::{get, post}};
 use tower_http::trace::TraceLayer;
 use crate::api::auth::auth_middleware;
 use crate::api::handlers::{self, AppState, create_repo, delete_config, delete_object, get_config, get_object, head_config, head_object, list_objects, post_config, post_object};
+use crate::api::metrics::metrics_handler;
 
 pub fn build_restic_router(state: AppState) -> Router {
     let max_body = usize::try_from(state.config.server.max_upload_bytes()).unwrap_or(usize::MAX);
@@ -22,5 +23,6 @@ pub fn build_metrics_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(handlers::healthz))
         .route("/readyz", get(handlers::readyz))
+        .route("/metrics", get(metrics_handler))
         .with_state(state)
 }

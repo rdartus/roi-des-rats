@@ -3,11 +3,14 @@ pub mod healer;
 pub mod keepalive;
 pub mod scheduler;
 pub mod scrubber;
+pub mod vault;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+use dashmap::DashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +26,7 @@ use crate::engine::codec::RsCodec;
 use crate::engine::reader::ObjectReader;
 use crate::recovery::crypto::BackupKeyRing;
 use crate::recovery::tombstones::TombstoneManager;
+use crate::maintenance::vault::{VaultClient, VaultTokenSyncer, reconcile_remotes_with_vault};
 use crate::storage::limiter::StorageLimiter;
 use crate::storage::{AccountRef, RemoteConfigManager, StorageBackend};
 
@@ -47,6 +51,11 @@ pub struct MaintenanceMetrics {
     pub rs_decode_count: AtomicU64,
     pub db_dirty: Arc<AtomicBool>,
     pub db_backup_last_success_ts: AtomicI64,
+    pub vault_sync_errors_total: AtomicU64,
+    pub sidecar_unavailable: AtomicBool,
+    pub sidecar_resync_pending: AtomicBool,
+    pub vault_watchdog_active: AtomicBool,
+    pub fallback_rs_objects: DashMap<String, AtomicU64>,
 }
 
 impl MaintenanceMetrics {
@@ -63,7 +72,38 @@ impl MaintenanceMetrics {
             rs_decode_count: AtomicU64::new(0),
             db_dirty,
             db_backup_last_success_ts: AtomicI64::new(0),
+            vault_sync_errors_total: AtomicU64::new(0),
+            sidecar_unavailable: AtomicBool::new(false),
+            sidecar_resync_pending: AtomicBool::new(false),
+            vault_watchdog_active: AtomicBool::new(false),
+            fallback_rs_objects: DashMap::new(),
         }
+    }
+
+    pub fn inc_vault_sync_errors(&self) {
+        self.vault_sync_errors_total.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn set_sidecar_unavailable(&self, unavailable: bool) {
+        self.sidecar_unavailable.store(unavailable, Ordering::Release);
+    }
+
+    pub fn inc_fallback_rs(&self, repo: &str) {
+        if let Some(entry) = self.fallback_rs_objects.get(repo) {
+            entry.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.fallback_rs_objects
+                .entry(repo.to_owned())
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn fallback_rs_count(&self, repo: &str) -> u64 {
+        self.fallback_rs_objects
+            .get(repo)
+            .map(|v| v.load(Ordering::Acquire))
+            .unwrap_or(0)
     }
 
     pub fn mark_db_dirty(&self) {
@@ -109,14 +149,25 @@ pub struct MaintenanceContext {
     pub config_path: Option<PathBuf>,
     pub htpasswd_file: Option<PathBuf>,
     pub rclone_conf_path: Option<PathBuf>,
-    pub key_ring: Option<Arc<BackupKeyRing>>,
+    pub key_ring: Arc<RwLock<Option<Arc<BackupKeyRing>>>>,
     pub tombstones: Option<Arc<TombstoneManager>>,
+    pub vault: Option<Arc<VaultClient>>,
+    pub vault_syncer: Option<Arc<VaultTokenSyncer>>,
     pub metrics: Arc<MaintenanceMetrics>,
 }
 
 impl MaintenanceContext {
     pub fn current_config(&self) -> AppConfig {
         self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn current_key_ring(&self) -> Option<Arc<BackupKeyRing>> {
+        self.key_ring.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_key_ring(&self, kr: Option<Arc<BackupKeyRing>>) {
+        let mut guard = self.key_ring.write().unwrap_or_else(|e| e.into_inner());
+        *guard = kr;
     }
 }
 
@@ -732,8 +783,26 @@ pub async fn reload_config_and_hot_add(
 
     let mut new_cfg = AppConfig::load(cfg_path)?;
 
-    // Reload htpasswd if configured, and always purge Argon2 moka cache.
-    if let Some(ht_path) = &ctx.htpasswd_file
+    // Reload htpasswd / DB_BACKUP_KEYS from Vault (if active) or htpasswd_file, and always purge Argon2 moka cache.
+    if let Some(ref vault) = ctx.vault {
+        match vault.read_internal_secrets().await {
+            Ok(internal) => {
+                if let Some(ref ht) = internal.restic_htpasswd {
+                    let entries = parse_htpasswd(ht)?;
+                    ctx.auth.reload(entries);
+                    report.auth_reloaded = true;
+                }
+                if let Some(ref keys_spec) = internal.db_backup_keys {
+                    let kr = BackupKeyRing::parse(keys_spec)?;
+                    ctx.set_key_ring(Some(Arc::new(kr)));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to reload internal secrets from Vault");
+                ctx.metrics.inc_vault_sync_errors();
+            }
+        }
+    } else if let Some(ht_path) = &ctx.htpasswd_file
         && let Ok(content) = std::fs::read_to_string(ht_path)
         && !content.trim().is_empty()
     {
@@ -743,6 +812,43 @@ pub async fn reload_config_and_hot_add(
     }
     ctx.auth.invalidate_cache();
     report.auth_cache_purged = true;
+
+    if let Some(ref vault) = ctx.vault
+        && let Some(ref rc) = ctx.remote_config
+    {
+        match reconcile_remotes_with_vault(
+            vault,
+            rc.as_ref(),
+            &new_cfg.accounts,
+            ctx.rclone_conf_path.as_deref(),
+            force_vault,
+        )
+        .await
+        {
+            Ok(vr) => {
+                tracing::info!(
+                    created = vr.created.len(),
+                    updated = vr.updated_from_vault.len(),
+                    pushed = vr.pushed_to_vault.len(),
+                    failed = vr.failed.len(),
+                    force_vault,
+                    "Vault remote reconciliation completed during reload"
+                );
+                for (r, err) in vr.failed {
+                    report.failed_accounts.insert(r, format!("vault reconcile failed: {err}"));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Vault remote reconciliation failed during reload");
+                ctx.metrics.inc_vault_sync_errors();
+            }
+        }
+        if let Some(ref syncer) = ctx.vault_syncer {
+            syncer
+                .update_tracked_remotes(new_cfg.accounts.iter().map(|a| a.rclone_remote.clone()))
+                .await;
+        }
+    }
 
     if let Some(limiter) = &ctx.limiter {
         limiter.sync_providers(&new_cfg.providers);
@@ -792,7 +898,7 @@ pub async fn reload_config_and_hot_add(
             if let Some(entry) = exists_in_dump {
                 remote_type = entry.get("type").and_then(|t| t.as_str()).map(str::to_owned);
             }
-            if (exists_in_dump.is_none() || force_vault)
+            if (exists_in_dump.is_none() || (force_vault && ctx.vault.is_none()))
                 && let Some(ref conf) = rclone_conf_content
                 && let Some((rtype, params)) = parse_rclone_conf_section(conf, &acct.rclone_remote)
             {

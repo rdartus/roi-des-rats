@@ -6,6 +6,8 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     pub server: ServerConfig,
+    #[serde(default)]
+    pub vault: Option<VaultConfig>,
     pub cache: CacheConfig,
     #[serde(default)]
     pub quotas: QuotasConfig,
@@ -19,6 +21,20 @@ pub struct AppConfig {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VaultConfig {
+    pub addr: String,
+    #[serde(default = "d_vault_auth_mount")] pub auth_mount: String,
+    #[serde(default = "d_vault_auth_role")] pub auth_role: String,
+    #[serde(default = "d_vault_kv_mount")] pub kv_mount: String,
+    #[serde(default = "d_vault_rclone_prefix")] pub rclone_secret_prefix: String,
+    #[serde(default = "d_vault_internal_path")] pub internal_secret_path: String,
+    #[serde(default = "d_vault_debounce_ms")] pub token_sync_debounce_ms: u64,
+    #[serde(default = "d_vault_poll_secs")] pub token_sync_poll_secs: u64,
+    #[serde(default = "d_vault_sa_token_path")] pub sa_token_path: PathBuf,
+    pub ca_cert_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -189,6 +205,20 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.server.tls_cert_path.is_some() != self.server.tls_key_path.is_some() {
+            bail!("server.tls_cert_path and server.tls_key_path must both be set or both be omitted");
+        }
+        if let Some(ref v) = self.vault {
+            if v.addr.trim().is_empty() {
+                bail!("invalid vault.addr: must be non-empty");
+            }
+            if v.kv_mount.trim().is_empty() {
+                bail!("invalid vault.kv_mount: must be non-empty");
+            }
+            if v.token_sync_poll_secs < 1 {
+                bail!("invalid vault.token_sync_poll_secs: require >= 1");
+            }
+        }
         if !(self.quotas.soft_limit_ratio > 0.0
             && self.quotas.soft_limit_ratio <= self.quotas.hard_limit_ratio
             && self.quotas.hard_limit_ratio <= 1.0)
@@ -285,3 +315,11 @@ fn d_drain_jitter_max() -> u64 { 120 }
 fn d_suspend_threshold() -> i64 { 5 }
 fn d_restic_cache_max_mib() -> u64 { 512 }
 fn d_max_parallel_restores() -> usize { 1 }
+fn d_vault_auth_mount() -> String { "kubernetes".to_owned() }
+fn d_vault_auth_role() -> String { "backup-proxy".to_owned() }
+fn d_vault_kv_mount() -> String { "secret".to_owned() }
+fn d_vault_rclone_prefix() -> String { "backup-proxy/rclone".to_owned() }
+fn d_vault_internal_path() -> String { "backup-proxy/internal".to_owned() }
+fn d_vault_debounce_ms() -> u64 { 500 }
+fn d_vault_poll_secs() -> u64 { 30 }
+fn d_vault_sa_token_path() -> PathBuf { PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token") }

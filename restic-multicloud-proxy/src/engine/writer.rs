@@ -21,6 +21,7 @@ use crate::engine::placement::{
 };
 use crate::engine::quotas::{QuotaPolicy, UsageDelta, record_usage_in_tx};
 use crate::error::{ProxyError, ProxyResult};
+use crate::maintenance::MaintenanceMetrics;
 use crate::recovery::tombstones::TombstoneManager;
 use crate::storage::{AccountRef, StorageBackend, StorageError};
 
@@ -127,6 +128,7 @@ pub struct ObjectWriter {
     in_flight_writes: Arc<DashMap<String, ()>>,
     db_dirty: Arc<AtomicBool>,
     tombstones: Option<Arc<TombstoneManager>>,
+    metrics: Option<Arc<MaintenanceMetrics>>,
 }
 
 impl ObjectWriter {
@@ -148,6 +150,7 @@ impl ObjectWriter {
             in_flight_writes: Arc::new(DashMap::new()),
             db_dirty: Arc::new(AtomicBool::new(false)),
             tombstones: None,
+            metrics: None,
         }
     }
 
@@ -158,6 +161,11 @@ impl ObjectWriter {
     ) -> Self {
         self.db_dirty = db_dirty;
         self.tombstones = tombstones;
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<MaintenanceMetrics>) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 
@@ -642,6 +650,11 @@ impl ObjectWriter {
             .await?;
         tx.commit().await?;
         self.db_dirty.store(true, Ordering::Release);
+        if plan.used_fallback_rs
+            && let Some(ref m) = self.metrics
+        {
+            m.inc_fallback_rs(repo);
+        }
 
         Ok(StatusCode::OK)
     }

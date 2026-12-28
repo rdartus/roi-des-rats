@@ -21,6 +21,7 @@ use crate::engine::quotas::QuotaPolicy;
 use crate::engine::reader::ObjectReader;
 use crate::engine::writer::ObjectWriter;
 use crate::error::{ProxyError, ProxyResult};
+use crate::maintenance::MaintenanceMetrics;
 use crate::recovery::tombstones::TombstoneManager;
 use crate::storage::{ByteRange, StorageBackend};
 
@@ -35,6 +36,7 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub ready: Arc<AtomicBool>,
     pub auth: Arc<AuthState>,
+    pub metrics: Arc<MaintenanceMetrics>,
     pub cache: Arc<DiskLruCache>,
     pub codec: RsCodec,
     pub writer: Arc<ObjectWriter>,
@@ -78,6 +80,24 @@ impl AppState {
         db_dirty: Arc<AtomicBool>,
         tombstones: Option<Arc<TombstoneManager>>,
     ) -> anyhow::Result<Self> {
+        let metrics = Arc::new(MaintenanceMetrics::with_dirty(
+            config.maintenance.scrub_gc_dry_run,
+            Arc::clone(&db_dirty),
+        ));
+        Self::with_all(db, storage, config, ready, auth, db_dirty, tombstones, metrics)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all(
+        db: Database,
+        storage: Arc<dyn StorageBackend>,
+        config: Arc<AppConfig>,
+        ready: Arc<AtomicBool>,
+        auth: Arc<AuthState>,
+        db_dirty: Arc<AtomicBool>,
+        tombstones: Option<Arc<TombstoneManager>>,
+        metrics: Arc<MaintenanceMetrics>,
+    ) -> anyhow::Result<Self> {
         let lru_max_bytes = (config.cache.lru_max_size_gib.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
         let cache = Arc::new(DiskLruCache::open(config.cache.lru_dir.clone(), lru_max_bytes)?);
         let codec = RsCodec::new(config.server.max_concurrent_rs_ops);
@@ -91,7 +111,8 @@ impl AppState {
                 config.server.max_upload_bytes(),
                 quota_policy,
             )
-            .with_recovery(db_dirty, tombstones),
+            .with_recovery(db_dirty, tombstones)
+            .with_metrics(Arc::clone(&metrics)),
         );
         let reader = Arc::new(ObjectReader::new(
             db.clone(),
@@ -102,7 +123,7 @@ impl AppState {
             config.server.range_direct_threshold_kib.saturating_mul(1024),
             quota_policy,
         ));
-        Ok(Self { db, storage, config, ready, auth, cache, codec, writer, reader })
+        Ok(Self { db, storage, config, ready, auth, metrics, cache, codec, writer, reader })
     }
 }
 
@@ -155,7 +176,17 @@ pub async fn healthz() -> impl IntoResponse { (StatusCode::OK, "ok") }
 pub async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
     if !st.ready.load(Ordering::Acquire) { return (StatusCode::SERVICE_UNAVAILABLE, "not ready"); }
     if st.db.health_check().await.is_err() { return (StatusCode::SERVICE_UNAVAILABLE, "db unavailable"); }
-    if st.storage.health_check().await.is_err() { return (StatusCode::SERVICE_UNAVAILABLE, "storage unavailable"); }
+    if st.storage.health_check().await.is_err() {
+        st.metrics.set_sidecar_unavailable(true);
+        if st.metrics.vault_watchdog_active.load(Ordering::Acquire) {
+            st.metrics.sidecar_resync_pending.store(true, Ordering::Release);
+        }
+        return (StatusCode::SERVICE_UNAVAILABLE, "storage unavailable");
+    }
+    if st.metrics.sidecar_resync_pending.load(Ordering::Acquire) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "sidecar resync in progress");
+    }
+    st.metrics.set_sidecar_unavailable(false);
     (StatusCode::OK, "ready")
 }
 

@@ -1,0 +1,164 @@
+# values.yaml pour bjw-s/app-template (release name recommandée : backup-proxy)
+defaultPodOptions:
+  automountServiceAccountToken: true
+  terminationGracePeriodSeconds: 180
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+
+serviceAccount:
+  backup-proxy: {}
+
+controllers:
+  backup-proxy:
+    type: deployment
+    replicas: 1
+    strategy: Recreate
+    serviceAccount:
+      identifier: backup-proxy
+
+    initContainers:
+      rclone-rcd:
+        restartPolicy: Always
+        image:
+          repository: rclone/rclone
+          tag: "1.76.1"
+        env:
+          HOME: /tmp
+          XDG_CONFIG_HOME: /tmp/rclone-config
+          XDG_CACHE_HOME: /tmp/rclone-cache
+        args:
+          - rcd
+          - --rc-addr=127.0.0.1:5572
+          - --rc-serve
+          - --config=/run/rclone/rclone.conf
+          - --cache-dir=/tmp/rclone-cache
+          - --retries=1
+          - --low-level-retries=3
+          - --rc-job-expire-duration=10m
+          - --buffer-size=8M
+          - --transfers=8
+          - --drive-use-trash=false
+        envFrom:
+          - secretRef: { name: backup-proxy-internal }
+        probes:
+          startup:
+            enabled: true
+            custom: true
+            spec: { tcpSocket: { port: 5572 }, failureThreshold: 30, periodSeconds: 2 }
+          readiness:
+            enabled: true
+            custom: true
+            spec: { tcpSocket: { port: 5572 }, periodSeconds: 10 }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: ["ALL"] }
+        resources:
+          requests: { cpu: 100m, memory: 128Mi }
+          limits: { memory: 1536Mi }
+
+    containers:
+      app:
+        image:
+          repository: ghcr.io/mon-org/restic-multicloud-proxy
+          tag: "0.1.0"
+        env:
+          RUST_LOG: info
+          PROXY_CONFIG_PATH: /etc/proxy/config/config.toml
+          RCLONE_RC_URL: http://127.0.0.1:5572
+          RCLONE_CONF_PATH: /run/rclone/rclone.conf
+          DB_PATH: /var/lib/proxy/db/catalog.db
+        envFrom:
+          - secretRef: { name: backup-proxy-internal }
+          - secretRef: { name: backup-proxy-admin } # contient ADMIN_TOKEN (jamais monté dans rclone-rcd)
+        probes:
+          liveness:
+            enabled: true
+            custom: true
+            spec: { httpGet: { path: /healthz, port: 9090 }, initialDelaySeconds: 10, periodSeconds: 15 }
+          readiness:
+            enabled: true
+            custom: true
+            spec: { httpGet: { path: /readyz, port: 9090 }, initialDelaySeconds: 5, periodSeconds: 10 }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: ["ALL"] }
+        resources:
+          requests: { cpu: 200m, memory: 256Mi }
+          limits: { memory: 2Gi }
+
+service:
+  app:
+    controller: backup-proxy
+    ports:
+      restic: { port: 8080 }
+      metrics: { port: 9090 }
+
+serviceMonitor:
+  app:
+    enabled: true
+    serviceName: '{{ include "bjw-s.common.lib.chart.names.fullname" $ }}'
+    endpoints:
+      - port: metrics
+        scheme: http
+        path: /metrics
+        interval: 30s
+
+persistence:
+  db:
+    type: persistentVolumeClaim
+    accessMode: ReadWriteOnce
+    size: 5Gi
+    advancedMounts:
+      backup-proxy:
+        app: [{ path: /var/lib/proxy/db }]
+  config:
+    type: configMap
+    identifier: config
+    advancedMounts:
+      backup-proxy:
+        app: [{ path: /etc/proxy/config, readOnly: true }]
+  tls:
+    type: secret
+    name: backup-proxy-tls
+    advancedMounts:
+      backup-proxy:
+        app: [{ path: /etc/proxy/tls, readOnly: true }]
+  rclone-conf:
+    type: emptyDir
+    medium: Memory
+    sizeLimit: 16Mi
+    advancedMounts:
+      backup-proxy:
+        app: [{ path: /run/rclone }]
+        rclone-rcd: [{ path: /run/rclone }]
+  lru-cache:
+    type: emptyDir
+    sizeLimit: 4Gi
+    advancedMounts:
+      backup-proxy:
+        app: [{ path: /var/cache/proxy/lru }]
+  staging:
+    type: emptyDir
+    sizeLimit: 7Gi
+    advancedMounts:
+      backup-proxy:
+        app: [{ path: /var/cache/proxy/staging }]
+        rclone-rcd: [{ path: /var/cache/proxy/staging, readOnly: true }]
+  tmp-app:
+    type: emptyDir
+    sizeLimit: 256Mi
+    advancedMounts:
+      backup-proxy:
+        app: [{ path: /tmp }]
+  tmp-rclone:
+    type: emptyDir
+    sizeLimit: 256Mi
+    advancedMounts:
+      backup-proxy:
+        rclone-rcd: [{ path: /tmp }]

@@ -108,6 +108,7 @@ fn v1_config(tmp: &TempDir, num_tier_b: usize, tier_a_quota: i64, tier_a_reserve
             rclone_op_timeout_secs: 30,
             emergency_restore_mode: false,
         },
+        vault: None,
         cache: CacheConfig {
             lru_dir: tmp.path().join("lru"),
             lru_max_size_gib: 1.0,

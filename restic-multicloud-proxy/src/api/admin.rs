@@ -101,6 +101,8 @@ struct StatusResponse {
     rs_decode_count: u64,
     db_dirty: bool,
     db_backup_last_success_ts: i64,
+    vault_sync_errors_total: u64,
+    sidecar_unavailable: bool,
     accounts_by_status: BTreeMap<String, i64>,
     objects_by_state: BTreeMap<String, i64>,
     jobs_by_type_status: BTreeMap<String, i64>,
@@ -130,6 +132,8 @@ async fn admin_status(State(st): State<AdminState>) -> Response {
         rs_decode_count: st.ctx.metrics.rs_decode_count.load(Ordering::Acquire),
         db_dirty: st.ctx.metrics.db_dirty.load(Ordering::Acquire),
         db_backup_last_success_ts: st.ctx.metrics.db_backup_last_success_ts.load(Ordering::Acquire),
+        vault_sync_errors_total: st.ctx.metrics.vault_sync_errors_total.load(Ordering::Acquire),
+        sidecar_unavailable: st.ctx.metrics.sidecar_unavailable.load(Ordering::Acquire),
         accounts_by_status: acct_rows.into_iter().collect(),
         objects_by_state: obj_rows.into_iter().collect(),
         jobs_by_type_status: job_rows
@@ -221,7 +225,7 @@ async fn admin_keepalive(State(st): State<AdminState>, Query(q): Query<KeepAlive
 }
 
 async fn admin_backup_db(State(st): State<AdminState>) -> Response {
-    let Some(ref key_ring) = st.ctx.key_ring else {
+    let Some(key_ring) = st.ctx.current_key_ring() else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "DB_BACKUP_KEYS not configured" })),
@@ -233,7 +237,7 @@ async fn admin_backup_db(State(st): State<AdminState>) -> Response {
         &st.ctx.db,
         Arc::clone(&st.ctx.storage),
         &cfg,
-        key_ring,
+        &key_ring,
         &cfg.cache.staging_dir,
         None,
         None,
@@ -254,7 +258,7 @@ async fn admin_backup_db(State(st): State<AdminState>) -> Response {
 }
 
 async fn admin_inventory_push(State(st): State<AdminState>, body: String) -> Response {
-    let Some(ref key_ring) = st.ctx.key_ring else {
+    let Some(key_ring) = st.ctx.current_key_ring() else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "DB_BACKUP_KEYS not configured" })),
@@ -285,7 +289,7 @@ async fn admin_inventory_push(State(st): State<AdminState>, body: String) -> Res
         &raw_toml,
         Arc::clone(&st.ctx.storage),
         &state_accounts,
-        key_ring,
+        &key_ring,
         &cfg.cache.staging_dir,
     )
     .await

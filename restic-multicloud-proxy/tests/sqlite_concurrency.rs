@@ -28,6 +28,7 @@ fn test_config(tmp: &TempDir) -> AppConfig {
             tls_cert_path: None, tls_key_path: None, max_upload_size_mib: 16, max_concurrent_rs_ops: 2,
             range_direct_threshold_kib: 1024, rclone_op_timeout_secs: 30, emergency_restore_mode: false,
         },
+        vault: None,
         cache: CacheConfig { lru_dir: tmp.path().join("lru"), lru_max_size_gib: 1.0, staging_dir: tmp.path().join("staging") },
         quotas: QuotasConfig::default(),
         maintenance: Default::default(),

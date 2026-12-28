@@ -353,6 +353,7 @@ fn v2_config(tmp: &TempDir) -> AppConfig {
             rclone_op_timeout_secs: 15,
             emergency_restore_mode: false,
         },
+        vault: None,
         cache: CacheConfig {
             lru_dir: tmp.path().join("lru"),
             lru_max_size_gib: 1.0,

@@ -17,6 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::ProviderConfig;
 use crate::db::sqlite::{Database, unix_now};
+use crate::maintenance::MaintenanceMetrics;
 
 use super::{AccountRef, BoxedByteStream, ByteRange, RangeData, RemoteEntry, RemoteQuota, StorageBackend, StorageError};
 
@@ -118,6 +119,7 @@ pub struct LimitedStorageBackend {
     limiter: Arc<StorageLimiter>,
     db: Option<Database>,
     suspend_error_threshold: AtomicI64,
+    metrics: Option<Arc<MaintenanceMetrics>>,
 }
 
 impl LimitedStorageBackend {
@@ -132,7 +134,13 @@ impl LimitedStorageBackend {
             limiter: Arc::new(StorageLimiter::new(providers, cooldown_duration)),
             db,
             suspend_error_threshold: AtomicI64::new(5),
+            metrics: None,
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<MaintenanceMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn with_suspend_threshold(self, threshold: i64) -> Self {
@@ -151,6 +159,9 @@ impl LimitedStorageBackend {
     async fn record_outcome<T>(&self, account: &AccountRef, result: Result<T, StorageError>) -> Result<T, StorageError> {
         match result {
             Ok(v) => {
+                if let Some(ref m) = self.metrics {
+                    m.set_sidecar_unavailable(false);
+                }
                 let cleared = self.limiter.clear_cooldown(&account.id);
                 if cleared && let Some(db) = &self.db
                     && let Ok(mut tx) = db.begin_write().await
@@ -168,6 +179,9 @@ impl LimitedStorageBackend {
             }
             Err(StorageError::SidecarUnavailable(m)) => {
                 // Never increment consecutive_errors or trigger COOLDOWN on sidecar failure.
+                if let Some(ref metrics) = self.metrics {
+                    metrics.set_sidecar_unavailable(true);
+                }
                 Err(StorageError::SidecarUnavailable(m))
             }
             Err(StorageError::RateLimited(m)) => {

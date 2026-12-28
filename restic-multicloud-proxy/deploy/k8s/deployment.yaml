@@ -1,0 +1,211 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backup-proxy
+  namespace: backups
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-proxy-db
+  namespace: backups
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backup-proxy
+  namespace: backups
+  labels:
+    app.kubernetes.io/name: backup-proxy
+    app.kubernetes.io/instance: backup-proxy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: backup-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backup-proxy
+        app.kubernetes.io/instance: backup-proxy
+    spec:
+      serviceAccountName: backup-proxy
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 180
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      initContainers:
+        - name: rclone-rcd
+          restartPolicy: Always
+          image: rclone/rclone:1.76.1
+          env:
+            - name: HOME
+              value: /tmp
+            - name: XDG_CONFIG_HOME
+              value: /tmp/rclone-config
+            - name: XDG_CACHE_HOME
+              value: /tmp/rclone-cache
+          args:
+            - rcd
+            - --rc-addr=127.0.0.1:5572
+            - --rc-serve
+            - --config=/run/rclone/rclone.conf
+            - --cache-dir=/tmp/rclone-cache
+            - --retries=1
+            - --low-level-retries=3
+            - --rc-job-expire-duration=10m
+            - --buffer-size=8M
+            - --transfers=8
+            - --drive-use-trash=false
+          envFrom:
+            - secretRef:
+                name: backup-proxy-internal
+          startupProbe:
+            tcpSocket:
+              port: 5572
+            failureThreshold: 30
+            periodSeconds: 2
+          readinessProbe:
+            tcpSocket:
+              port: 5572
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 1536Mi
+          volumeMounts:
+            - name: rclone-conf
+              mountPath: /run/rclone
+            - name: staging
+              mountPath: /var/cache/proxy/staging
+              readOnly: true
+            - name: tmp-rclone
+              mountPath: /tmp
+      containers:
+        - name: app
+          image: ghcr.io/mon-org/restic-multicloud-proxy:0.1.0
+          ports:
+            - name: restic
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: RUST_LOG
+              value: info
+            - name: PROXY_CONFIG_PATH
+              value: /etc/proxy/config/config.toml
+            - name: RCLONE_RC_URL
+              value: http://127.0.0.1:5572
+            - name: RCLONE_CONF_PATH
+              value: /run/rclone/rclone.conf
+            - name: DB_PATH
+              value: /var/lib/proxy/db/catalog.db
+          envFrom:
+            - secretRef:
+                name: backup-proxy-internal
+            - secretRef:
+                name: backup-proxy-admin
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+            - name: db
+              mountPath: /var/lib/proxy/db
+            - name: config
+              mountPath: /etc/proxy/config
+              readOnly: true
+            - name: tls
+              mountPath: /etc/proxy/tls
+              readOnly: true
+            - name: rclone-conf
+              mountPath: /run/rclone
+            - name: lru-cache
+              mountPath: /var/cache/proxy/lru
+            - name: staging
+              mountPath: /var/cache/proxy/staging
+            - name: tmp-app
+              mountPath: /tmp
+      volumes:
+        - name: db
+          persistentVolumeClaim:
+            claimName: backup-proxy-db
+        - name: config
+          configMap:
+            name: backup-proxy-config
+        - name: tls
+          secret:
+            secretName: backup-proxy-tls
+        - name: rclone-conf
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: lru-cache
+          emptyDir:
+            sizeLimit: 4Gi
+        - name: staging
+          emptyDir:
+            sizeLimit: 7Gi
+        - name: tmp-app
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp-rclone
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backup-proxy
+  namespace: backups
+  labels:
+    app.kubernetes.io/instance: backup-proxy
+spec:
+  selector:
+    app.kubernetes.io/instance: backup-proxy
+  ports:
+    - name: restic
+      port: 8080
+      targetPort: restic
+    - name: metrics
+      port: 9090
+      targetPort: metrics

@@ -164,6 +164,7 @@ fn base_config(tmp: &TempDir, providers: Vec<ProviderConfig>, accounts: Vec<Acco
             rclone_op_timeout_secs: 30,
             emergency_restore_mode: false,
         },
+        vault: None,
         cache: CacheConfig {
             lru_dir: tmp.path().join("lru"),
             lru_max_size_gib: 1.0,
@@ -259,8 +260,10 @@ async fn setup_stack(
         config_path,
         htpasswd_file,
         rclone_conf_path: None,
-        key_ring: None,
+        key_ring: Arc::new(RwLock::new(None)),
         tombstones: None,
+        vault: None,
+        vault_syncer: None,
         metrics,
     };
     (app_state, ctx)

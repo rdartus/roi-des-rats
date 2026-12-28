@@ -13,12 +13,14 @@ use restic_proxy::api::admin::{AdminState, build_admin_router};
 use restic_proxy::api::auth::{AuthState, hash_password};
 use restic_proxy::api::handlers::AppState;
 use restic_proxy::api::router::{build_metrics_router, build_restic_router};
+use restic_proxy::api::tls::{HotReloadCertResolver, build_tls_acceptor, ensure_crypto_provider, serve_https};
 use restic_proxy::config::AppConfig;
 use restic_proxy::db::reconcile::reconcile_config;
 use restic_proxy::db::recovery::recover_dirty_state;
 use restic_proxy::db::sqlite::Database;
 use restic_proxy::engine::quotas::sync_accounts_about;
 use restic_proxy::maintenance::scheduler::JobScheduler;
+use restic_proxy::maintenance::vault::{VaultClient, VaultTokenSyncer, reconcile_remotes_with_vault};
 use restic_proxy::maintenance::{MaintenanceContext, MaintenanceMetrics};
 use restic_proxy::recovery::backup::run_db_backup;
 use restic_proxy::recovery::crypto::BackupKeyRing;
@@ -40,7 +42,7 @@ use restic_proxy::storage::rclone::{RcloneClient, RcloneConfig};
 use restic_proxy::storage::{RemoteConfigManager, StorageBackend};
 
 #[derive(Debug, Parser)]
-#[command(name = "restic-proxy", version, about = "Multi-cloud Restic REST v2 proxy (v5)")]
+#[command(name = "restic-proxy", version, about = "Multi-cloud Restic REST v2 proxy (v6)")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -76,7 +78,9 @@ struct Cli {
     inventory_output: Option<PathBuf>,
     #[arg(long)]
     restic_cache_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = true)]
+    #[arg(long, env = "VAULT_TOKEN")]
+    vault_token: Option<String>,
+    #[arg(long)]
     no_vault: bool,
 }
 
@@ -341,15 +345,14 @@ async fn run_restore_standalone_cli(args: RestoreStandaloneArgs) -> anyhow::Resu
 async fn run_sync_restic_cache_cli(args: SyncResticCacheArgs) -> anyhow::Result<()> {
     let cfg = AppConfig::load(&args.config)?;
     let key_ring = BackupKeyRing::parse(&args.db_backup_keys)?;
-    let (storage, _): (Arc<dyn StorageBackend>, Option<Arc<dyn RemoteConfigManager>>) =
-        init_inner_storage(
-            args.rclone_rc_url.as_deref(),
-            args.rclone_rc_user.clone(),
-            args.rclone_rc_pass.clone(),
-            &args.local_fs_root,
-            Duration::from_secs(cfg.server.rclone_op_timeout_secs),
-        )
-        .await?;
+    let (storage, _, _) = init_inner_storage(
+        args.rclone_rc_url.as_deref(),
+        args.rclone_rc_user.clone(),
+        args.rclone_rc_pass.clone(),
+        &args.local_fs_root,
+        Duration::from_secs(cfg.server.rclone_op_timeout_secs),
+    )
+    .await?;
 
     match args.direction.as_str() {
         "push" => {
@@ -382,13 +385,19 @@ async fn run_sync_restic_cache_cli(args: SyncResticCacheArgs) -> anyhow::Result<
     Ok(())
 }
 
+type StorageInit = (
+    Arc<dyn StorageBackend>,
+    Option<Arc<dyn RemoteConfigManager>>,
+    Option<Arc<RcloneClient>>,
+);
+
 async fn init_inner_storage(
     rc_url: Option<&str>,
     rc_user: Option<String>,
     rc_pass: Option<String>,
     mock_root: &std::path::Path,
     op_timeout: Duration,
-) -> anyhow::Result<(Arc<dyn StorageBackend>, Option<Arc<dyn RemoteConfigManager>>)> {
+) -> anyhow::Result<StorageInit> {
     if let Some(rc_url) = rc_url.filter(|s| !s.trim().is_empty()) {
         let rc_cfg = RcloneConfig::new(rc_url, rc_user, rc_pass, op_timeout);
         let client = Arc::new(RcloneClient::new(rc_cfg).context("init rclone client")?);
@@ -405,12 +414,12 @@ async fn init_inner_storage(
         }
         tracing::info!(rc_url = %rc_url, "using rclone-rcd storage backend");
         let rc_mgr: Arc<dyn RemoteConfigManager> = client.clone();
-        Ok((client, Some(rc_mgr)))
+        Ok((client.clone(), Some(rc_mgr), Some(client)))
     } else {
         let local = Arc::new(LocalFsBackend::new(mock_root));
         local.health_check().await.context("local storage health check failed")?;
         tracing::info!(mock_root = %mock_root.display(), "using LocalFsBackend");
-        Ok((local, None))
+        Ok((local, None, None))
     }
 }
 
@@ -456,6 +465,8 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
+    ensure_crypto_provider();
+
     let mut cfg_val = AppConfig::load(&cli.config)?;
     if cli.emergency_restore {
         cfg_val.server.emergency_restore_mode = true;
@@ -465,20 +476,50 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.cache.staging_dir)?;
     std::fs::create_dir_all(&config.cache.lru_dir)?;
 
-    let key_ring: Option<Arc<BackupKeyRing>> = match cli.db_backup_keys.as_deref().filter(|s| !s.trim().is_empty()) {
+    let db_dirty = Arc::new(AtomicBool::new(false));
+    let maint_metrics = Arc::new(MaintenanceMetrics::with_dirty(
+        config.maintenance.scrub_gc_dry_run,
+        Arc::clone(&db_dirty),
+    ));
+
+    let mut key_ring: Option<Arc<BackupKeyRing>> = match cli.db_backup_keys.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(spec) => Some(Arc::new(BackupKeyRing::parse(spec).context("parse DB_BACKUP_KEYS")?)),
         None => None,
     };
+    let mut auth_state = load_auth_state(&cli)?;
 
-    let auth = Arc::new(load_auth_state(&cli)?);
+    let vault_client: Option<Arc<VaultClient>> = if !cli.no_vault && let Some(ref vcfg) = config.vault {
+        let vc = Arc::new(VaultClient::new(
+            vcfg.clone(),
+            cli.vault_token.clone(),
+            Arc::clone(&maint_metrics),
+        )?);
+        vc.authenticate().await.context("initial Vault authentication failed")?;
+        let internal = vc.read_internal_secrets().await.context("read internal secrets from Vault")?;
+        if let Some(ref ht) = internal.restic_htpasswd {
+            auth_state = AuthState::from_htpasswd(ht).context("parse Vault RESTIC_HTPASSWD")?;
+            tracing::info!("loaded RESTIC_HTPASSWD from Vault");
+        }
+        if let Some(ref keys_spec) = internal.db_backup_keys {
+            key_ring = Some(Arc::new(BackupKeyRing::parse(keys_spec).context("parse Vault DB_BACKUP_KEYS")?));
+            tracing::info!("loaded DB_BACKUP_KEYS from Vault");
+        }
+        Some(vc)
+    } else {
+        None
+    };
+
+    let auth = Arc::new(auth_state);
     tracing::info!(
         auth_enabled = auth.is_enabled(),
         db_backup_keys_loaded = key_ring.is_some(),
+        vault_enabled = vault_client.is_some(),
+        tls_enabled = config.server.tls_cert_path.is_some(),
         "configuration loaded"
     );
 
     // Initialize storage backend BEFORE DB migrations/DR so Tier A is reachable immediately.
-    let (inner_storage, remote_config) = init_inner_storage(
+    let (inner_storage, remote_config, rclone_client) = init_inner_storage(
         cli.rclone_rc_url.as_deref(),
         cli.rclone_rc_user.clone(),
         cli.rclone_rc_pass.clone(),
@@ -486,6 +527,43 @@ async fn main() -> anyhow::Result<()> {
         Duration::from_secs(config.server.rclone_op_timeout_secs),
     )
     .await?;
+
+    if let Some(ref vc) = vault_client
+        && let Some(ref rc) = remote_config
+    {
+        let vr = reconcile_remotes_with_vault(
+            vc,
+            rc.as_ref(),
+            &config.accounts,
+            cli.rclone_conf_path.as_deref(),
+            false,
+        )
+        .await
+        .context("initial Vault remote reconciliation failed")?;
+        tracing::info!(
+            created = vr.created.len(),
+            updated = vr.updated_from_vault.len(),
+            pushed = vr.pushed_to_vault.len(),
+            skipped = vr.skipped_missing_in_vault.len(),
+            failed = vr.failed.len(),
+            "initial Vault remote reconciliation completed"
+        );
+        if !vr.failed.is_empty() {
+            maint_metrics.inc_vault_sync_errors();
+        }
+    }
+
+    let vault_syncer: Option<Arc<VaultTokenSyncer>> = if let Some(ref vc) = vault_client
+        && let Some(ref conf_path) = cli.rclone_conf_path
+    {
+        Some(Arc::new(VaultTokenSyncer::new(
+            Arc::clone(vc),
+            conf_path.clone(),
+            config.accounts.iter().map(|a| a.rclone_remote.clone()),
+        )))
+    } else {
+        None
+    };
 
     let mut post_dr_dry_run = false;
     let db = if cli.rebuild_catalog_from_remotes {
@@ -575,12 +653,12 @@ async fn main() -> anyhow::Result<()> {
             Some(db.clone()),
             Duration::from_secs(60),
         )
-        .with_suspend_threshold(config.maintenance.suspend_error_threshold),
+        .with_suspend_threshold(config.maintenance.suspend_error_threshold)
+        .with_metrics(Arc::clone(&maint_metrics)),
     );
     let limiter = limited.limiter();
     let storage: Arc<dyn StorageBackend> = limited;
 
-    let db_dirty = Arc::new(AtomicBool::new(false));
     let shared_config = Arc::new(RwLock::new((*config).clone()));
     let tombstones = Arc::new(TombstoneManager::new(
         db.clone(),
@@ -590,7 +668,7 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     let ready = Arc::new(AtomicBool::new(false));
-    let state = AppState::with_auth_and_recovery(
+    let state = AppState::with_all(
         db.clone(),
         Arc::clone(&storage),
         Arc::clone(&config),
@@ -598,6 +676,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&auth),
         Arc::clone(&db_dirty),
         Some(Arc::clone(&tombstones)),
+        Arc::clone(&maint_metrics),
     )?;
 
     let report = recover_dirty_state(&db, &config.cache.staging_dir, &state.cache).await?;
@@ -617,50 +696,157 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(synced_about, "initial operations/about sync completed");
 
     let initial_gc_dry_run = config.maintenance.scrub_gc_dry_run || post_dr_dry_run;
-    let maint_metrics = Arc::new(MaintenanceMetrics::with_dirty(initial_gc_dry_run, Arc::clone(&db_dirty)));
+    maint_metrics.scrub_gc_dry_run.store(initial_gc_dry_run, Ordering::Release);
+    let shared_key_ring = Arc::new(RwLock::new(key_ring.clone()));
     let maint_ctx = MaintenanceContext {
         db: db.clone(),
         storage: Arc::clone(&storage),
         codec: state.codec.clone(),
         cache: Arc::clone(&state.cache),
         reader: Arc::clone(&state.reader),
-        config: shared_config,
+        config: Arc::clone(&shared_config),
         auth: Arc::clone(&auth),
         limiter: Some(limiter),
-        remote_config,
+        remote_config: remote_config.clone(),
         config_path: Some(cli.config.clone()),
         htpasswd_file: cli.htpasswd_file.clone(),
         rclone_conf_path: cli.rclone_conf_path.clone(),
-        key_ring: key_ring.clone(),
+        key_ring: shared_key_ring,
         tombstones: Some(tombstones),
+        vault: vault_client.clone(),
+        vault_syncer: vault_syncer.clone(),
         metrics: Arc::clone(&maint_metrics),
     };
 
     let admin_state = AdminState::new(maint_ctx.clone(), cli.admin_token.clone(), Arc::clone(&ready));
+
+    let (tx, _) = tokio::sync::broadcast::channel::<()>(1);
+    let (rx1, mut rx2, mut rx3, rx_sched) = (tx.subscribe(), tx.subscribe(), tx.subscribe(), tx.subscribe());
+
+    let tls_setup = match (&config.server.tls_cert_path, &config.server.tls_key_path) {
+        (Some(cert), Some(key)) => {
+            let resolver = HotReloadCertResolver::new(cert.clone(), key.clone())
+                .context("load initial TLS certificate")?;
+            let watcher_handle = resolver
+                .spawn_watcher(tx.subscribe())
+                .context("spawn TLS hot-reload watcher")?;
+            let acceptor = build_tls_acceptor(Arc::clone(&resolver))?;
+            Some((acceptor, watcher_handle))
+        }
+        _ => None,
+    };
+
+    let vault_renew_handle = vault_client
+        .as_ref()
+        .map(|vc| vc.spawn_token_renewer(tx.subscribe()));
+    let vault_watch_handle = if let Some(ref syncer) = vault_syncer {
+        Some(syncer.spawn_watcher(tx.subscribe()).context("spawn Vault OAuth2 token watcher")?)
+    } else {
+        None
+    };
+
+    // Lightweight watchdog detecting rclone-rcd crashes/restarts (core/pid) and re-injecting remotes from Vault.
+    let watchdog_handle = rclone_client.map(|rc| {
+        if vault_client.is_some() {
+            maint_metrics.vault_watchdog_active.store(true, Ordering::Release);
+        }
+        let mut rx_wd = tx.subscribe();
+        let metrics_wd = Arc::clone(&maint_metrics);
+        let vault_wd = vault_client.clone();
+        let cfg_wd = Arc::clone(&shared_config);
+        let conf_path_wd = cli.rclone_conf_path.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            let mut was_down = false;
+            let mut last_epoch = rc.pid_epoch();
+            loop {
+                tokio::select! {
+                    _ = rx_wd.recv() => break,
+                    _ = interval.tick() => {
+                        match rc.check_pid().await {
+                            Ok((_pid, changed)) => {
+                                let cur_epoch = rc.pid_epoch();
+                                let epoch_changed = cur_epoch != last_epoch;
+                                last_epoch = cur_epoch;
+                                let pending = metrics_wd.sidecar_resync_pending.load(Ordering::Acquire);
+                                if changed || epoch_changed || was_down || pending {
+                                    tracing::warn!(changed, epoch_changed, was_down, pending, "rclone-rcd recovered or restarted; resyncing remotes");
+                                    if let Some(ref vc) = vault_wd {
+                                        metrics_wd.sidecar_resync_pending.store(true, Ordering::Release);
+                                        let accounts = cfg_wd.read().unwrap_or_else(|e| e.into_inner()).accounts.clone();
+                                        match reconcile_remotes_with_vault(vc, rc.as_ref(), &accounts, conf_path_wd.as_deref(), false).await {
+                                            Ok(vr) => {
+                                                tracing::info!(created = vr.created.len(), updated = vr.updated_from_vault.len(), pushed = vr.pushed_to_vault.len(), "sidecar recovery Vault reconcile complete");
+                                                was_down = false;
+                                                metrics_wd.sidecar_resync_pending.store(false, Ordering::Release);
+                                                metrics_wd.set_sidecar_unavailable(false);
+                                            }
+                                            Err(e) => {
+                                                tracing::error!(error = %e, "sidecar recovery Vault reconcile failed");
+                                                metrics_wd.inc_vault_sync_errors();
+                                                was_down = true;
+                                                metrics_wd.set_sidecar_unavailable(true);
+                                            }
+                                        }
+                                    } else {
+                                        was_down = false;
+                                        metrics_wd.sidecar_resync_pending.store(false, Ordering::Release);
+                                        metrics_wd.set_sidecar_unavailable(false);
+                                    }
+                                } else {
+                                    metrics_wd.set_sidecar_unavailable(false);
+                                }
+                            }
+                            Err(_) => {
+                                was_down = true;
+                                if vault_wd.is_some() {
+                                    metrics_wd.sidecar_resync_pending.store(true, Ordering::Release);
+                                }
+                                metrics_wd.set_sidecar_unavailable(true);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
     ready.store(true, Ordering::Release);
 
     let restic_l = TcpListener::bind(&config.server.bind_addr).await?;
     let metrics_l = TcpListener::bind(&config.server.metrics_addr).await?;
     let admin_l = TcpListener::bind(&config.server.admin_addr).await?;
+    let tls_active = tls_setup.is_some();
     tracing::info!(
         restic = %config.server.bind_addr,
         metrics = %config.server.metrics_addr,
         admin = %config.server.admin_addr,
+        tls = tls_active,
+        vault = vault_client.is_some(),
         scrub_gc_dry_run = initial_gc_dry_run,
         no_vault = cli.no_vault,
-        "restic-proxy v5 started"
+        "restic-proxy v6 started"
     );
-
-    let (tx, _) = tokio::sync::broadcast::channel::<()>(1);
-    let (mut rx1, mut rx2, mut rx3, rx_sched) = (tx.subscribe(), tx.subscribe(), tx.subscribe(), tx.subscribe());
 
     let scheduler_handle = tokio::spawn(JobScheduler::new(maint_ctx.clone()).run(rx_sched));
 
     let restic_state = state.clone();
-    let mut h1 = tokio::spawn(async move {
-        axum::serve(restic_l, build_restic_router(restic_state))
-            .with_graceful_shutdown(async move { let _ = rx1.recv().await; })
-            .await
+    let (acceptor_opt, tls_watcher_handle) = match tls_setup {
+        Some((a, wh)) => (Some(a), Some(wh)),
+        None => (None, None),
+    };
+    let mut h1: tokio::task::JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
+        if let Some(acceptor) = acceptor_opt {
+            serve_https(restic_l, build_restic_router(restic_state), acceptor, rx1).await
+        } else {
+            let mut rx_http = rx1;
+            axum::serve(restic_l, build_restic_router(restic_state))
+                .with_graceful_shutdown(async move { let _ = rx_http.recv().await; })
+                .await
+                .map_err(anyhow::Error::from)
+        }
     });
     let mut h2 = tokio::spawn(async move {
         axum::serve(metrics_l, build_metrics_router(state))
@@ -708,11 +894,25 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!(error = %e, "admin server error during shutdown");
         }
         let _ = scheduler_handle.await;
+        if let Some(wh) = tls_watcher_handle { let _ = wh.await; }
+        if let Some(vh) = vault_renew_handle { let _ = vh.await; }
+        if let Some(vw) = vault_watch_handle { let _ = vw.await; }
+        if let Some(wd) = watchdog_handle { let _ = wd.await; }
     })
     .await
     {
         Ok(()) => {}
         Err(_) => tracing::warn!("timed out after 45s waiting for in-flight transfers during SIGTERM"),
+    }
+
+    // Flush OAuth2 tokens to Vault synchronously (10 s budget).
+    if let Some(ref syncer) = vault_syncer {
+        match tokio::time::timeout(Duration::from_secs(10), syncer.sync_changed_tokens_once()).await {
+            Ok(Ok(n)) if n > 0 => tracing::info!(synced = n, "flushed OAuth2 tokens to Vault during shutdown"),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "OAuth2 token flush during shutdown failed"),
+            Err(_) => tracing::warn!("OAuth2 token flush during shutdown timed out after 10s"),
+        }
     }
 
     // Flush pending tombstones (10 s budget).
@@ -723,14 +923,14 @@ async fn main() -> anyhow::Result<()> {
 
     // Final BACKUP_DB if dirty, strictly bounded to 60 s.
     if db_dirty.load(Ordering::Acquire) {
-        if let Some(ref kr) = key_ring {
+        if let Some(kr) = maint_ctx.current_key_ring() {
             tracing::info!("db_dirty=true at shutdown; running BACKUP_DB with 60s budget");
             let cfg_now = maint_ctx.current_config();
             match run_db_backup(
                 &db,
                 Arc::clone(&storage),
                 &cfg_now,
-                kr,
+                &kr,
                 &cfg_now.cache.staging_dir,
                 None,
                 Some(Instant::now() + Duration::from_secs(60)),
@@ -752,7 +952,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     db.wal_checkpoint_truncate().await?;
-    tracing::info!("restic-proxy v5 stopped cleanly");
+    tracing::info!("restic-proxy v6 stopped cleanly");
     Ok(())
 }
 

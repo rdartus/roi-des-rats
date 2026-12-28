@@ -9,7 +9,7 @@ Pour la conception détaillée et les choix d'architecture, voir [Architecture e
 | Composant / Port | Rôle |
 | :--- | :--- |
 | **`restic-proxy`** (`:8080`) | API HTTP Restic REST v2 (streaming JSON, HTTP `Range` hybride, verrous `locks/` locaux en SQLite, Basic Auth Argon2id optionnelle) |
-| **Métriques & Santé** (`:9090`) | `/healthz` (liveness) et `/readyz` (readiness : DB + stockage / `rclone-rcd`) |
+| **Métriques & Santé** (`:9090`) | `/healthz` (liveness), `/readyz` (readiness : DB + stockage / `rclone-rcd`), `/metrics` (Prometheus) |
 | **API d'administration** (`127.0.0.1:9091`) | Routes `/admin/*` strictement locales, protégées par `Authorization: Bearer <ADMIN_TOKEN>` (*fail-closed* `401` si absent) |
 | **`rclone-rcd`** (`127.0.0.1:5572`) | Sidecar de transport multi-cloud (`rclone/rclone:1.76.1`, `--rc-serve`) |
 | **SQLite WAL** (`catalog.db`) | Catalogue d'objets/shards, quotas glissants (`MONTHLY`/`DAILY`/`HOURLY`), file `background_jobs`, `restic_locks` |
@@ -24,7 +24,7 @@ Pour la conception détaillée et les choix d'architecture, voir [Architecture e
 | **v3** | Quotas (`MONTHLY`/`DAILY`/`HOURLY`), failover d'upload, Auth Argon2 & `recover_dirty_state()` | Fait |
 | **v4** | Workers (`Healer`, `Drainer`, `Scrubber`, `GC`, `Keep-Alive`), API & CLI `admin` | Fait |
 | **v5** | `BACKUP_DB` streaming (`zstd` + `XChaCha20-Poly1305`), tombstones, DR (A, B, C) & restore PVCs/disques | Fait |
-| **v6** | Vault OAuth2 CAS, TLS `rustls` hot-reload, métriques Prometheus/`PrometheusRule` & déploiement K8s | À venir |
+| **v6** | Vault OAuth2 CAS, TLS `rustls` hot-reload, métriques Prometheus/`PrometheusRule` & déploiement K8s | Fait |
 
 ---
 
@@ -40,6 +40,7 @@ Pour la conception détaillée et les choix d'architecture, voir [Architecture e
 | **Python 3** (module stdlib `sqlite3`) | `3.x` | Vérifications SQLite dans les scripts `test_v*.sh` |
 | **`curl`** | Système | Sondes `/readyz` dans les scripts de test |
 | **`restic`** | `>= 0.19.1` *(optionnel)* | Tests CLI locaux ; sinon les scripts utilisent `restic/restic:0.19.1` en Docker |
+| **`openssl`** | Système | Génération de certificats TLS de test dans `scripts/test_v6.sh` |
 
 > **Note environnement Coder / Docker-in-Docker (DinD)**
 > Si `/tmp` n'est pas partagé entre votre conteneur de dev et le daemon Docker (seul `/home/coder` est monté des deux côtés), les bind-mounts créés par `mktemp -d` dans `/tmp` apparaîtront comme des répertoires vides côté Docker (`Is a directory`).
@@ -62,7 +63,8 @@ restic-multicloud-proxy/
 ├── docker-compose.yml         # Stack locale nominal (rclone-rcd + restic-proxy)
 ├── docker-compose.recovery.yml# Stack locale de secours (Scénario B : --standalone-recovery --emergency-restore)
 ├── migrations/0001_init.sql   # Schéma SQLite complet
-├── scripts/test_v0.sh..v5.sh  # Test Gates automatisés par version
+├── deploy/                    # Manifestes Helm (bjw-s/app-template), K8s, PrometheusRule, NetworkPolicy, Vault HCL
+├── scripts/test_v0.sh..v6.sh  # Test Gates automatisés par version
 ├── src/                       # Code source (api, db, engine, maintenance, recovery, storage)
 └── tests/                     # Tests d'intégration et chaos sur LocalFsBackend
 ```
@@ -163,10 +165,42 @@ Passez ensuite `http://<user>:<pass>@127.0.0.1:8080/critical/` dans `RESTIC_REPO
 | `--rebuild-catalog-from-remotes` | — | `false` | Force le Scénario C (reconstruction complète depuis les remotes) |
 | `--inventory-output` | — | — | Chemin où écrire `targets.toml` déchiffré en Scénario B |
 | `--restic-cache-dir` | — | — | Répertoire de restauration du cache client Restic en Scénario B |
+| `--vault-token` | `VAULT_TOKEN` | — | Token Vault explicite (sinon authentification Kubernetes ServiceAccount JWT) |
+| `--no-vault` | — | `false` | Désactive l'intégration HashiCorp Vault même si `[vault]` est défini dans `config.toml` |
 
 ---
 
-## 3. Administrer le proxy
+## 3. Vault, TLS à chaud, Observabilité & Déploiement Kubernetes
+
+### HashiCorp Vault (KV v2 par remote & Write-Back CAS)
+
+Ajoutez la section `[vault]` dans `config.toml` (authentification Kubernetes ServiceAccount par défaut, renouvellement proactif à **70 % du TTL** et ré-auth automatique sur `403`) :
+
+- Secrets attendus :
+  - `secret/data/backup-proxy/internal` : `RESTIC_HTPASSWD` et `DB_BACKUP_KEYS`.
+  - `secret/data/backup-proxy/rclone/{remote_name}` : `type` et paramètres rclone (convention `plaintext_password`, injectés via `config/create` avec `opt: { obscure: true, nonInteractive: true }`).
+- Au démarrage et sur `admin reload`, si un token OAuth2 local possède un `expiry` strictement plus récent que Vault, le proxy pousse local → Vault via `PATCH` (`application/merge-patch+json`) + `CAS` (*read-merge-retry*) sans écraser le token frais (sauf `--force-vault`).
+- Un watcher `notify` surveille le répertoire de `rclone.conf` (lecture seule, debounce 500 ms, poll 30 s, flush synchrone au `SIGTERM`).
+
+### TLS `rustls` avec rechargement à chaud
+
+Lorsque `server.tls_cert_path` et `server.tls_key_path` sont définis, `:8080` sert HTTPS (HTTP/1.1 & HTTP/2, provider `ring`). Un watcher `notify` surveille les répertoires parents (compatible `mv` atomique et swaps `..data` de Secrets Kubernetes) et recharge la clé via `ResolvesServerCert` en conservant l'ancien certificat en cas d'écriture partielle ou corrompue.
+
+### Métriques Prometheus (`:9090/metrics`)
+
+Expose les 10 métriques au format OpenMetrics/Prometheus : `backup_proxy_objects_total{repo,state}`, `backup_proxy_fallback_rs_objects_total{repo}`, `backup_proxy_jobs_total{job_type,status}`, `backup_proxy_heal_throttled_by_quota`, `backup_proxy_accounts_total{status}`, `backup_proxy_db_backup_last_success_timestamp_seconds`, `backup_proxy_vault_sync_errors_total`, `backup_proxy_scrub_gc_dry_run`, `backup_proxy_sidecar_unavailable`, `backup_proxy_account_quota_ratio{account,window}`.
+
+### Artefacts de déploiement (`restic-multicloud-proxy/deploy/`)
+
+- `deploy/helm/values.yaml` — chart `bjw-s/app-template` (`Deployment` `Recreate`, sidecar natif `rclone-rcd` `1.76.1`, `ServiceMonitor`).
+- `deploy/k8s/deployment.yaml` — manifeste Kubernetes autonome (`ServiceAccount`, `PVC`, `Deployment`, `Service`).
+- `deploy/k8s/prometheus-rule.yaml` — règles d'alerting `PrometheusRule` (9 alertes).
+- `deploy/k8s/network-policy.yaml` — `NetworkPolicy` (ingress `:8080`/`:9090`, egress DNS/Vault/internet hors RFC1918).
+- `deploy/vault/backup-proxy-policy.hcl` & `deploy/vault/setup-vault-k8s.sh` — politique Vault HCL et configuration Kubernetes Auth.
+
+---
+
+## 4. Administrer le proxy
 
 L'API d'administration écoute exclusivement sur `127.0.0.1:9091` et exige `Authorization: Bearer <ADMIN_TOKEN>`. Le binaire embarque la sous-commande `admin` (compatible `distroless`, lit automatiquement `ADMIN_TOKEN` et `ADMIN_URL=http://127.0.0.1:9091`).
 
@@ -201,7 +235,7 @@ kubectl exec deploy/backup-proxy -c app -- /usr/local/bin/restic-proxy admin sta
 
 ---
 
-## 4. Reprise post-désastre (DR), Restauration & Arrêt gracieux
+## 5. Reprise post-désastre (DR), Restauration & Arrêt gracieux
 
 ### Arrêt gracieux (`SIGTERM`)
 
@@ -256,7 +290,7 @@ restic-proxy sync-restic-cache \
 
 ---
 
-## 5. Tests & Validation
+## 6. Tests & Validation
 
 ### Lint, tests unitaires et chaos (`LocalFsBackend`)
 
@@ -275,7 +309,7 @@ docker build --target runtime -t restic-proxy:ci .
 docker run --rm restic-proxy:ci --version
 ```
 
-### Test Gates E2E (`v0` → `v5`)
+### Test Gates E2E (`v0` → `v6`)
 
 ```bash
 # Gates v0 et v1 (dans le conteneur tester avec vrai restic 0.19.1)
@@ -287,12 +321,13 @@ docker run --rm --network host -u "$(id -u):$(id -g)" \
   -v /home/coder/.cache/restic-target:/target \
   restic-proxy:tester sh -c 'SKIP_CARGO_CHECKS=1 ./scripts/test_v0.sh && SKIP_CARGO_CHECKS=1 ./scripts/test_v1.sh'
 
-# Gates Docker Compose v2 à v5 (avec vrais rclone/rclone:1.76.1 et restic/restic:0.19.1)
+# Gates Docker Compose v2 à v6 (avec vrais rclone/rclone:1.76.1, restic/restic:0.19.1 et hashicorp/vault:1.18)
 # Exporter TMPDIR sous /home/coder dans un workspace Coder DinD :
 mkdir -p /home/coder/.cache/tmp-e2e
 TMPDIR=/home/coder/.cache/tmp-e2e RESTIC_PROXY_IMAGE=restic-proxy:ci ./scripts/test_v2.sh
 TMPDIR=/home/coder/.cache/tmp-e2e RESTIC_PROXY_IMAGE=restic-proxy:ci ./scripts/test_v3.sh
 TMPDIR=/home/coder/.cache/tmp-e2e RESTIC_PROXY_IMAGE=restic-proxy:ci ./scripts/test_v4.sh
 TMPDIR=/home/coder/.cache/tmp-e2e RESTIC_PROXY_IMAGE=restic-proxy:ci ./scripts/test_v5.sh
+TMPDIR=/home/coder/.cache/tmp-e2e RESTIC_PROXY_IMAGE=restic-proxy:ci ./scripts/test_v6.sh
 rm -rf /home/coder/.cache/tmp-e2e
 ```
