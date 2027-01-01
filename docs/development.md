@@ -123,6 +123,7 @@ docker run --rm restic-proxy:ci --version
 - **GitHub Actions** ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) : déclenché sur `push` (`main` et tags `v*`), `pull_request` et `workflow_dispatch`.
   1. Job **`test-v1`** : construit `--target tester` (cache Buildx `type=gha`), met en cache le registre Cargo et `target/`, puis exécute `./scripts/test_v0.sh && SKIP_CARGO_CHECKS=1 ./scripts/test_v1.sh`.
   2. Job **`docker-runtime`** (dépend de `test-v1`) : construit l'image `distroless` (`restic-proxy:ci`), exécute un smoke-test `--version`, puis lance séquentiellement `test_v2.sh`, `test_v3.sh`, `test_v4.sh`, `test_v5.sh` et `test_v6.sh`.
+  3. Job **`publish`** (dépend de `docker-runtime`, sur `push` vers `main` / tags `v*` ou `workflow_dispatch`) : publie l'image `runtime` sur `ghcr.io/rdartus/roi-des-rats` avec les tags SemVer lus depuis `restic-multicloud-proxy/Cargo.toml` (`latest`, `<major>` si `>= 1`, `<major>.<minor>`, `<major>.<minor>.<patch>`).
 - **Renovate** ([renovate.json](../renovate.json)) : maintient les managers `github-actions` (groupé) et `cargo` (groupement des mises à jour `minor`/`patch` + maintenance `Cargo.lock`).
 
 ---
