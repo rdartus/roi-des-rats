@@ -36,12 +36,15 @@ controllers:
           - --rc-serve
           - --config=/run/rclone/rclone.conf
           - --cache-dir=/tmp/rclone-cache
+          - --bind=0.0.0.0
           - --retries=1
           - --low-level-retries=3
           - --rc-job-expire-duration=10m
           - --buffer-size=8M
           - --transfers=8
           - --drive-use-trash=false
+          - --mega-hard-delete
+          - --jottacloud-hard-delete
         envFrom:
           - secretRef: { name: backup-proxy-internal }
         probes:
@@ -65,7 +68,7 @@ controllers:
       app:
         image:
           repository: ghcr.io/mon-org/restic-multicloud-proxy
-          tag: "0.1.0"
+          tag: "0.1.1"
         env:
           RUST_LOG: info
           PROXY_CONFIG_PATH: /etc/proxy/config/config.toml

@@ -12,8 +12,8 @@ Le déploiement repose sur un `Deployment` à **`replicas: 1`** et **`strategy: 
 
 | Conteneur | Image | Rôle & ports | Montage clé |
 | :--- | :--- | :--- | :--- |
-| **`rclone-rcd`** (`initContainer`, `restartPolicy: Always`) | `rclone/rclone:1.76.1` | Sidecar natif de transport (`127.0.0.1:5572`, `--rc-serve`, `--retries=1`, `--low-level-retries=3`, `--rc-job-expire-duration=10m`, `--drive-use-trash=false`) | `/run/rclone` (RW), `/var/cache/proxy/staging` (**RO**), `/tmp` (`tmp-rclone` isolé) |
-| **`app`** (`restic-proxy`) | `ghcr.io/mon-org/restic-multicloud-proxy:0.1.0` (distroless) | API Restic (`:8080`), métriques/santé (`:9090`), admin local (`127.0.0.1:9091`) | `/var/lib/proxy/db` (PVC RWO 5Gi), `/etc/proxy/config` (RO), `/etc/proxy/tls` (RO), `/run/rclone` (RW), `/var/cache/proxy/lru` (4Gi), `/var/cache/proxy/staging` (RW, 7Gi), `/tmp` (`tmp-app` isolé) |
+| **`rclone-rcd`** (`initContainer`, `restartPolicy: Always`) | `rclone/rclone:1.76.1` | Sidecar natif de transport (`127.0.0.1:5572`, `--rc-serve`, `--bind=0.0.0.0`, `--retries=1`, `--low-level-retries=3`, `--rc-job-expire-duration=10m`, `--drive-use-trash=false`, `--mega-hard-delete`, `--jottacloud-hard-delete`) | `/run/rclone` (RW), `/var/cache/proxy/staging` (**RO**), `/tmp` (`tmp-rclone` isolé) |
+| **`app`** (`restic-proxy`) | `ghcr.io/mon-org/restic-multicloud-proxy:0.1.1` (distroless) | API Restic (`:8080`), métriques/santé (`:9090`), admin local (`127.0.0.1:9091`) | `/var/lib/proxy/db` (PVC RWO 5Gi), `/etc/proxy/config` (RO), `/etc/proxy/tls` (RO), `/run/rclone` (RW), `/var/cache/proxy/lru` (4Gi), `/var/cache/proxy/staging` (RW, 7Gi), `/tmp` (`tmp-app` isolé) |
 
 Points de durcissement appliqués dans les deux manifestes :
 - `runAsNonRoot: true`, `runAsUser: 1000`, `runAsGroup: 1000`, `fsGroup: 1000`, `fsGroupChangePolicy: OnRootMismatch`.

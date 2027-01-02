@@ -281,6 +281,7 @@ impl StorageBackend for RcloneClient {
             .into_owned();
         let dst_fs = Self::dst_fs(account);
         let dst_remote = remote_path.trim_start_matches('/');
+        validate_safe_remote_path(dst_remote)?;
 
         let start_epoch = self.pid_epoch.load(Ordering::Acquire);
         let start_val = self
@@ -523,12 +524,89 @@ pub fn classify_reqwest_error(err: reqwest::Error) -> StorageError {
     StorageError::SidecarUnavailable(err.to_string())
 }
 
+const BLOCKED_REMOTE_EXTENSIONS: &[&str] = &[
+    "bin", "exe", "bat", "cmd", "com", "msi", "scr", "dll", "sh",
+];
+
+const SENSITIVE_QUERY_PARAMS: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "access_token",
+    "token",
+    "password",
+    "pass",
+    "secret",
+    "auth_token",
+    "client_secret",
+];
+
+/// Rejects remote filenames whose extension is commonly blocked by cloud providers (e.g. Koofr blocks `.bin`).
+pub fn validate_safe_remote_path(remote_path: &str) -> Result<(), StorageError> {
+    let filename = remote_path.rsplit('/').next().unwrap_or(remote_path);
+    if let Some((_, ext)) = filename.rsplit_once('.') {
+        let lower = ext.to_ascii_lowercase();
+        if BLOCKED_REMOTE_EXTENSIONS.contains(&lower.as_str()) {
+            return Err(StorageError::InvalidPath(format!(
+                "blocked remote file extension '.{lower}' in '{remote_path}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Redacts sensitive URL query parameter values (e.g. `?key=...`, `&access_token=...`) in error messages.
+pub fn redact_sensitive_urls(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+
+    while let Some(sep_idx) = rest.find(['?', '&']) {
+        let sep_char = rest.as_bytes()[sep_idx] as char;
+        out.push_str(&rest[..=sep_idx]);
+        let after_sep = &rest[sep_idx + 1..];
+
+        if let Some(eq_idx) = after_sep.find('=') {
+            let param_name = &after_sep[..eq_idx];
+            let valid_name = !param_name.is_empty()
+                && param_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            let is_sensitive = valid_name
+                && SENSITIVE_QUERY_PARAMS.contains(&param_name.to_ascii_lowercase().as_str());
+            if is_sensitive {
+                out.push_str(param_name);
+                out.push_str("=REDACTED");
+                let after_eq = &after_sep[eq_idx + 1..];
+                let val_end = after_eq
+                    .find(|c: char| {
+                        c == '&'
+                            || c.is_whitespace()
+                            || c == '"'
+                            || c == '\''
+                            || c == ')'
+                            || c == ']'
+                            || c == '\\'
+                    })
+                    .unwrap_or(after_eq.len());
+                rest = &after_eq[val_end..];
+                continue;
+            }
+        }
+        let _ = sep_char;
+        rest = after_sep;
+    }
+
+    out.push_str(rest);
+    out
+}
+
 pub fn classify_rclone_error(status: StatusCode, body: &str) -> StorageError {
-    let msg = serde_json::from_str::<RcloneErrorBody>(body)
+    let raw_msg = serde_json::from_str::<RcloneErrorBody>(body)
         .ok()
         .and_then(|b| b.error)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| body.trim().to_owned());
+    let msg = redact_sensitive_urls(&raw_msg);
     let lower = msg.to_ascii_lowercase();
 
     if status == StatusCode::TOO_MANY_REQUESTS
@@ -540,6 +618,10 @@ pub fn classify_rclone_error(status: StatusCode, body: &str) -> StorageError {
         || lower.contains("bandwidth limit")
     {
         return StorageError::RateLimited(msg);
+    }
+    // Provider content-policy blocks (e.g. Koofr HTTP 403 FileBlocked) are not credential failures.
+    if lower.contains("fileblocked") || lower.contains("file download restricted") {
+        return StorageError::Backend(msg);
     }
     if status == StatusCode::UNAUTHORIZED
         || status == StatusCode::FORBIDDEN
@@ -646,5 +728,36 @@ mod tests {
         assert_eq!(parse_rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_rfc3339_unix("2026-12-27T00:00:00.123456Z"), Some(1_798_329_600));
         assert_eq!(parse_rfc3339_unix("invalid"), None);
+    }
+
+    #[test]
+    fn validates_safe_remote_paths() {
+        assert!(matches!(validate_safe_remote_path("shards/ab/obj.bin"), Err(StorageError::InvalidPath(_))));
+        assert!(matches!(validate_safe_remote_path("foo/bar.BIN"), Err(StorageError::InvalidPath(_))));
+        assert!(matches!(validate_safe_remote_path("payload.exe"), Err(StorageError::InvalidPath(_))));
+        assert!(validate_safe_remote_path("critical/shards/ab/deadbeef.k4_m2_s0_sz4096.cafebabe").is_ok());
+        assert!(validate_safe_remote_path("critical/meta/keys/0123456789abcdef").is_ok());
+        assert!(validate_safe_remote_path("_system/keepalive/acct-1.txt").is_ok());
+        assert!(validate_safe_remote_path("_system/tombstones/critical/1700_uuid.log").is_ok());
+        assert!(validate_safe_remote_path("_system/catalog/catalog_1700.db.zst.enc").is_ok());
+    }
+
+    #[test]
+    fn classifies_file_blocked_as_backend_and_redacts_query_secrets() {
+        let blocked = classify_rclone_error(
+            StatusCode::FORBIDDEN,
+            r#"{"error":"FileBlocked: File download restricted due to possible dangerous content"}"#,
+        );
+        assert!(matches!(blocked, StorageError::Backend(_)));
+
+        let raw = r#"Get "https://filelu.com/rclone/account/info?key=RC_secret123&foo=bar&access_token=tok456": timeout"#;
+        let redacted = redact_sensitive_urls(raw);
+        assert!(!redacted.contains("RC_secret123"));
+        assert!(!redacted.contains("tok456"));
+        assert!(redacted.contains("?key=REDACTED&foo=bar&access_token=REDACTED"));
+
+        let err = classify_rclone_error(StatusCode::INTERNAL_SERVER_ERROR, raw);
+        assert!(!err.to_string().contains("RC_secret123"));
+        assert!(err.to_string().contains("key=REDACTED"));
     }
 }

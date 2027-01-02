@@ -450,7 +450,7 @@ async fn heal_rs_object(
         let bytes = &all_reconstructed[idx];
         let shard_sha = hex::encode(Sha256::digest(bytes));
         let remote_path = shard_remote_path(&obj.repo_id, &obj.object_name, k, m, idx, obj.size_bytes as u64, &shard_sha);
-        let local_path = work_dir.join(format!("s{idx}.bin"));
+        let local_path = work_dir.join(format!("s{idx}.shard"));
         if let Err(e) = tokio::fs::write(&local_path, bytes).await {
             return Ok(HealOutcome::RetryableError(format!("write healed shard: {e}")));
         }

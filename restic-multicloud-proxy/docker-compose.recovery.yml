@@ -13,11 +13,15 @@ services:
       - --rc-pass=devpass
       - --config=/run/rclone/rclone.conf
       - --cache-dir=/tmp/rclone-cache
+      - --bind=0.0.0.0
       - --retries=1
       - --low-level-retries=3
       - --rc-job-expire-duration=10m
       - --buffer-size=8M
       - --transfers=8
+      - --drive-use-trash=false
+      - --mega-hard-delete
+      - --jottacloud-hard-delete
     volumes:
       - ./dev/rclone:/run/rclone:rw
       - ./dev/mock-clouds:/mock-clouds:rw

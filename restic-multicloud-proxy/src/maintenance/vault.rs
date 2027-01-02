@@ -134,6 +134,37 @@ pub fn extract_token_expiry_unix(token_json: &str) -> Option<i64> {
     parse_rfc3339_offset_unix(expiry_str)
 }
 
+/// Extracts the non-empty `refresh_token` from an rclone OAuth2 JSON `token` string.
+pub fn extract_refresh_token(token_json: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(token_json).ok()?;
+    val.get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Decides whether writing `new_token` over `vault_token` should be skipped.
+/// Never drops a rotated single-use `refresh_token` (e.g. Box) when `expiry` is equal.
+pub fn should_skip_token_update(new_token: &str, vault_token: &str) -> bool {
+    if new_token == vault_token {
+        return true;
+    }
+    if let (Some(ne), Some(ve)) = (
+        extract_token_expiry_unix(new_token),
+        extract_token_expiry_unix(vault_token),
+    ) {
+        if ne < ve {
+            return true;
+        }
+        if ne == ve {
+            let new_rt = extract_refresh_token(new_token);
+            let vault_rt = extract_refresh_token(vault_token);
+            return new_rt.is_none() || new_rt == vault_rt;
+        }
+    }
+    false
+}
+
 /// Parses all `[remote]` sections in `rclone.conf` (read-only) and returns `remote_name -> token`.
 pub fn parse_all_rclone_tokens(content: &str) -> BTreeMap<String, String> {
     let mut tokens = BTreeMap::new();
@@ -521,7 +552,6 @@ impl VaultClient {
     ) -> anyhow::Result<CasWriteOutcome> {
         let secret_path = self.rclone_secret_path(remote_name);
         let url = self.kv_data_url(&secret_path);
-        let new_expiry = extract_token_expiry_unix(new_token);
 
         for attempt in 0..MAX_CAS_RETRIES {
             let cached_ver = if attempt == 0 {
@@ -536,17 +566,11 @@ impl VaultClient {
                 match self.read_kv_secret(&secret_path).await? {
                     Some(sec) => {
                         self.last_known_versions.insert(remote_name.to_owned(), sec.version);
-                        if let Some(vault_tok) = sec.data.get("token").and_then(|v| v.as_str()) {
-                            if vault_tok == new_token {
-                                self.remember_synced_token(remote_name, vault_tok);
-                                return Ok(CasWriteOutcome::SkippedNotNewer);
-                            }
-                            if let (Some(ne), Some(ve)) = (new_expiry, extract_token_expiry_unix(vault_tok))
-                                && ne <= ve
-                            {
-                                self.remember_synced_token(remote_name, vault_tok);
-                                return Ok(CasWriteOutcome::SkippedNotNewer);
-                            }
+                        if let Some(vault_tok) = sec.data.get("token").and_then(|v| v.as_str())
+                            && should_skip_token_update(new_token, vault_tok)
+                        {
+                            self.remember_synced_token(remote_name, vault_tok);
+                            return Ok(CasWriteOutcome::SkippedNotNewer);
                         }
                         sec.version
                     }
@@ -910,5 +934,20 @@ mod tests {
         assert_eq!(parsed.get("gdrive_a").map(String::as_str), Some(tok_a));
         assert_eq!(parsed.get("onedrive_b").map(String::as_str), Some(tok_b));
         assert!(!parsed.contains_key("s3_r2"));
+    }
+
+    #[test]
+    fn skips_stale_or_unchanged_oauth2_tokens_but_keeps_rotated_refresh_token() {
+        let base = r#"{"access_token":"a1","refresh_token":"rt1","expiry":"2027-01-02T10:00:00Z"}"#;
+        let older = r#"{"access_token":"a0","refresh_token":"rt0","expiry":"2027-01-02T09:59:59Z"}"#;
+        let same_exp_same_rt = r#"{"access_token":"a2","refresh_token":"rt1","expiry":"2027-01-02T10:00:00Z"}"#;
+        let same_exp_rotated_rt = r#"{"access_token":"a2","refresh_token":"rt2","expiry":"2027-01-02T10:00:00Z"}"#;
+        let newer = r#"{"access_token":"a3","refresh_token":"rt1","expiry":"2027-01-02T11:00:00Z"}"#;
+
+        assert!(should_skip_token_update(base, base));
+        assert!(should_skip_token_update(older, base));
+        assert!(should_skip_token_update(same_exp_same_rt, base));
+        assert!(!should_skip_token_update(same_exp_rotated_rt, base));
+        assert!(!should_skip_token_update(newer, base));
     }
 }

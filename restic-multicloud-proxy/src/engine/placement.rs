@@ -562,6 +562,8 @@ mod tests {
             shard_remote_path("critical", "deadbeef01", 4, 2, 5, 2001, "cafebabe"),
             "critical/shards/de/deadbeef01.k4_m2_s5_sz2001.cafebabe"
         );
+        assert!(!shard_remote_path("critical", "deadbeef01", 4, 2, 5, 2001, "cafebabe").to_ascii_lowercase().ends_with(".bin"));
+        assert!(!metadata_remote_path("critical", "snapshots", "abc123").to_ascii_lowercase().ends_with(".bin"));
     }
 
     #[test]

@@ -301,7 +301,7 @@ fn decode_pass1(
 }
 
 fn write_encoded_shard(out_dir: &Path, index: usize, role: ShardRole, bytes: &[u8]) -> Result<EncodedShard, CodecError> {
-    let path = out_dir.join(format!("shard_{index}.bin"));
+    let path = out_dir.join(format!("shard_{index}.shard"));
     let mut f = File::create(&path)?;
     f.write_all(bytes)?;
     f.flush()?;

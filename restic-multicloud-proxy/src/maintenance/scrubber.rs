@@ -386,7 +386,7 @@ pub async fn run_deep_scrub(
             continue;
         }
 
-        let tmp_path = cfg.cache.staging_dir.join(format!("deepscrub-{}-{}.bin", sh.shard_id, Uuid::new_v4()));
+        let tmp_path = cfg.cache.staging_dir.join(format!("deepscrub-{}-{}.part", sh.shard_id, Uuid::new_v4()));
         let _guard = TempFileGuard(tmp_path.clone());
         let acct_ref = AccountRef {
             id: sh.account_id.clone(),

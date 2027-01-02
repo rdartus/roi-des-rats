@@ -62,12 +62,15 @@ spec:
             - --rc-serve
             - --config=/run/rclone/rclone.conf
             - --cache-dir=/tmp/rclone-cache
+            - --bind=0.0.0.0
             - --retries=1
             - --low-level-retries=3
             - --rc-job-expire-duration=10m
             - --buffer-size=8M
             - --transfers=8
             - --drive-use-trash=false
+            - --mega-hard-delete
+            - --jottacloud-hard-delete
           envFrom:
             - secretRef:
                 name: backup-proxy-internal
@@ -101,7 +104,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: app
-          image: ghcr.io/mon-org/restic-multicloud-proxy:0.1.0
+          image: ghcr.io/mon-org/restic-multicloud-proxy:0.1.1
           ports:
             - name: restic
               containerPort: 8080

@@ -401,17 +401,17 @@ async fn rclone_async_put_get_list_delete_about_and_config_rpcs() {
     std::fs::write(&src, &data).unwrap();
 
     client.mkdir(&acc, "critical/shards/aa").await.unwrap();
-    client.put_file(&acc, &src, "critical/shards/aa/test.bin").await.unwrap();
-    client.get_file(&acc, "critical/shards/aa/test.bin", &dst).await.unwrap();
+    client.put_file(&acc, &src, "critical/shards/aa/test.shard").await.unwrap();
+    client.get_file(&acc, "critical/shards/aa/test.shard", &dst).await.unwrap();
     assert_eq!(std::fs::read(&dst).unwrap(), data);
 
-    let rdata = client.get_range(&acc, "critical/shards/aa/test.bin", ByteRange { start: 10, end: 59 }).await.unwrap();
+    let rdata = client.get_range(&acc, "critical/shards/aa/test.shard", ByteRange { start: 10, end: 59 }).await.unwrap();
     assert!(!rdata.is_full_object);
     assert_eq!(rdata.bytes.as_ref(), &data[10..=59]);
 
     let entries = client.list_dir(&acc, "critical/shards/aa").await.unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "test.bin");
+    assert_eq!(entries[0].name, "test.shard");
     assert_eq!(entries[0].size, 4096);
     assert!(entries[0].mod_time.is_some());
 
@@ -420,8 +420,8 @@ async fn rclone_async_put_get_list_delete_about_and_config_rpcs() {
     mock_st.about_unsupported.store(true, Ordering::SeqCst);
     assert!(client.about(&acc).await.unwrap().is_none());
 
-    client.delete_file(&acc, "critical/shards/aa/test.bin").await.unwrap();
-    client.delete_file(&acc, "critical/shards/aa/nonexistent.bin").await.unwrap();
+    client.delete_file(&acc, "critical/shards/aa/test.shard").await.unwrap();
+    client.delete_file(&acc, "critical/shards/aa/nonexistent.shard").await.unwrap();
 
     let dump = client.config_dump().await.unwrap();
     assert!(dump.get("mock_a1").is_some());
